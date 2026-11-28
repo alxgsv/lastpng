@@ -1,0 +1,10 @@
+[package]
+name = "lastpng"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+adler2 = "=2.0.1"
+png = "=0.18.1"
+libdeflater = "=1.26.1"
