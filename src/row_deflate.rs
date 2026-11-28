@@ -1,6 +1,13 @@
+use std::{ffi::c_void, ptr::NonNull};
+
 unsafe extern "C" {
+    fn lastpng_adler32(initial: u32, src: *const u8, len: usize) -> u32;
+    fn lastpng_alloc_compressor(effort: std::ffi::c_int) -> *mut c_void;
+    fn lastpng_free_compressor(compressor: *mut c_void);
+    fn lastpng_probe_size(compressor: *mut c_void, src: *const u8, len: usize) -> usize;
     fn lastpng_row_bound(len: usize) -> usize;
     fn lastpng_compress_rows(
+        effort: std::ffi::c_int,
         src: *const u8,
         len: usize,
         stride: usize,
@@ -9,12 +16,42 @@ unsafe extern "C" {
     ) -> usize;
 }
 
-pub(super) fn compress(filtered: &[u8], row_bytes: usize) -> Result<Vec<u8>, &'static str> {
+pub(super) fn adler32(data: &[u8]) -> u32 {
+    unsafe { lastpng_adler32(1, data.as_ptr(), data.len()) }
+}
+
+pub(super) struct FilterProbe {
+    compressor: NonNull<c_void>,
+}
+
+impl FilterProbe {
+    pub(super) fn new() -> Option<Self> {
+        let compressor = NonNull::new(unsafe { lastpng_alloc_compressor(2) })?;
+        Some(Self { compressor })
+    }
+
+    pub(super) fn compressed_size(&mut self, band: &[u8]) -> usize {
+        unsafe { lastpng_probe_size(self.compressor.as_ptr(), band.as_ptr(), band.len()) }
+    }
+}
+
+impl Drop for FilterProbe {
+    fn drop(&mut self) {
+        unsafe { lastpng_free_compressor(self.compressor.as_ptr()) }
+    }
+}
+
+pub(super) fn compress(
+    filtered: &[u8],
+    row_bytes: usize,
+    effort: i32,
+) -> Result<Vec<u8>, &'static str> {
     // The bound is computed for this exact input length. Both slices stay
     // alive for the synchronous call, and C owns its per-call compressor.
     let mut output = vec![0; unsafe { lastpng_row_bound(filtered.len()) }];
     let len = unsafe {
         lastpng_compress_rows(
+            effort,
             filtered.as_ptr(),
             filtered.len(),
             row_bytes,
@@ -23,8 +60,61 @@ pub(super) fn compress(filtered: &[u8], row_bytes: usize) -> Result<Vec<u8>, &'s
         )
     };
     if len == 0 {
-        return Err("level 5 DEFLATE compression failed");
+        return Err("DEFLATE compression failed");
     }
     output.truncate(len);
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FilterProbe, compress};
+
+    #[test]
+    fn probe_size_matches_written_stream() {
+        let mut probe = FilterProbe::new().unwrap();
+        let mut state = 219_u32;
+        let noise: Vec<_> = (0..196_608)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 24) as u8
+            })
+            .collect();
+        let mut mixed = noise.clone();
+        mixed[32_768..65_536].fill(0);
+        for len in [0, 1, 47, 48, 256, 16_384, 65_535, 65_536, noise.len()] {
+            for data in [&noise[..len], &mixed[..len]] {
+                assert_eq!(
+                    probe.compressed_size(data),
+                    compress(data, 0, 2).unwrap().len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_rows_round_trip_across_the_deflate_window() {
+        for stride in [257, 32767, 32768, 32769] {
+            let mut state = 13_u32;
+            let mut input = Vec::new();
+            for row in 0..24 {
+                for x in 0..stride {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let byte = match row % 6 {
+                        1 | 2 if x % 509 != 0 => input[input.len() - stride],
+                        3 | 4 => (x % 11) as u8,
+                        _ => (state >> 24) as u8,
+                    };
+                    input.push(byte);
+                }
+            }
+            for effort in [5, 8, 10] {
+                let stream = compress(&input, stride, effort).unwrap();
+                let decoded =
+                    miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&stream, input.len())
+                        .unwrap();
+                assert_eq!(decoded, input);
+            }
+        }
+    }
 }

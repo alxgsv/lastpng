@@ -697,6 +697,9 @@ struct deflate_output_bitstream {
 	 */
 	unsigned bitcount;
 
+	/* Completed bytes in a size-only filter probe (next == NULL). */
+	size_t measured_bytes;
+
 	/*
 	 * Pointer to the position in the output buffer at which the next byte
 	 * should be written
@@ -1724,8 +1727,7 @@ deflate_flush_block(struct libdeflate_compressor *c,
 	bitbuf_t bitbuf = os->bitbuf;
 	unsigned bitcount = os->bitcount;
 	u8 *out_next = os->next;
-	u8 * const out_fast_end =
-		os->end - MIN(WORDBYTES - 1, os->end - out_next);
+	u8 *out_fast_end;
 	/*
 	 * The cost for each block type, in bits.  Start with the cost of the
 	 * block header which is 3 bits.
@@ -1742,7 +1744,7 @@ deflate_flush_block(struct libdeflate_compressor *c,
 	ASSERT(block_length <= MAX_BLOCK_LENGTH);
 	ASSERT(bitcount <= 7);
 	ASSERT((bitbuf & ~(((bitbuf_t)1 << bitcount) - 1)) == 0);
-	ASSERT(out_next <= os->end);
+	ASSERT(!out_next || out_next <= os->end);
 	ASSERT(!os->overflow);
 
 	/* Precompute the precode items and build the precode. */
@@ -1807,6 +1809,13 @@ deflate_flush_block(struct libdeflate_compressor *c,
 	 */
 
 	best_cost = MIN(dynamic_cost, MIN(static_cost, uncompressed_cost));
+
+	if (!out_next) {
+		os->measured_bytes += (bitcount + best_cost) >> 3;
+		os->bitcount = (bitcount + best_cost) & 7;
+		return;
+	}
+	out_fast_end = os->end - MIN(WORDBYTES - 1, os->end - out_next);
 
 	/* If the block isn't going to fit, then stop early. */
 	if (DIV_ROUND_UP(bitcount + best_cost, 8) > os->end - out_next) {
@@ -2607,6 +2616,7 @@ deflate_compress_lazy_generic(struct libdeflate_compressor * restrict c,
 			      const u8 *in, size_t in_nbytes,
 			      struct deflate_output_bitstream *os, bool lazy2)
 {
+	unsigned lookahead_probes = 0, lookahead_wins = 0, cooldown = 0;
 	const u8 *in_next = in;
 	const u8 *in_end = in_next + in_nbytes;
 	const u8 *in_cur_base = in_next;
@@ -2672,6 +2682,24 @@ deflate_compress_lazy_generic(struct libdeflate_compressor * restrict c,
 						       seq);
 				continue;
 			}
+			/* The chain can stop at nice_len before visiting the previous
+			 * PNG row. Only replace the match when its extra length pays
+			 * for the change in distance, using the lazy parser's score. */
+			if (!lazy2 && cur_len >= nice_len && cur_len < max_len &&
+			    c->row_distance && (size_t)(in_next - in) >= c->row_distance &&
+			    cur_offset != c->row_distance) {
+				const u8 *above = in_next - c->row_distance;
+				if (above[cur_len] == in_next[cur_len] &&
+				    memcmp(in_next, above, 3) == 0) {
+					u32 len = lz_extend(in_next, above, 3, max_len);
+					if (len > cur_len &&
+					    4 * (int)(len - cur_len) + (int)bsr32(cur_offset) -
+					    (int)bsr32(c->row_distance) > 2) {
+						cur_len = len;
+						cur_offset = c->row_distance;
+					}
+				}
+			}
 			in_next++;
 
 have_cur_match:
@@ -2736,7 +2764,14 @@ have_cur_match:
 				goto have_cur_match;
 			}
 
-			if (lazy2) {
+			/* Back off the second lookahead when it rarely changes the
+			 * parse. The one-lookahead path still indexes skipped bytes. */
+			if (lazy2 && lookahead_probes == 16) {
+				cooldown = lookahead_wins <= 1 ? 128 : 0;
+				lookahead_probes = lookahead_wins = 0;
+			}
+			if (lazy2 && (cooldown == 0 || --cooldown == 0)) {
+				lookahead_probes++;
 				/* In lazy2 mode, look ahead another position */
 				adjust_max_and_nice_len(&max_len, &nice_len,
 							in_end - in_next);
@@ -2754,6 +2789,7 @@ have_cur_match:
 				    4 * (int)(next_len - cur_len) +
 				    ((int)bsr32(cur_offset) -
 				     (int)bsr32(next_offset)) > 6) {
+					lookahead_wins++;
 					/*
 					 * There's a much better match two
 					 * positions ahead, so use two literals.
@@ -3108,7 +3144,7 @@ static const struct {
  */
 static void
 deflate_choose_default_litlen_costs(struct libdeflate_compressor *c,
-				    const u8 *block_begin, u32 block_length,
+				    u32 block_length,
 				    u32 *lit_cost, u32 *len_sym_cost)
 {
 	u32 num_used_literals = 0;
@@ -3118,11 +3154,7 @@ deflate_choose_default_litlen_costs(struct libdeflate_compressor *c,
 	u32 i;
 
 	/* Calculate the number of distinct literals that exist in the data. */
-	memset(c->freqs.litlen, 0,
-	       DEFLATE_NUM_LITERALS * sizeof(c->freqs.litlen[0]));
 	cutoff = literal_freq >> 11; /* Ignore literals used very rarely. */
-	for (i = 0; i < block_length; i++)
-		c->freqs.litlen[block_begin[i]]++;
 	for (i = 0; i < DEFLATE_NUM_LITERALS; i++) {
 		if (c->freqs.litlen[i] > cutoff)
 			num_used_literals++;
@@ -3298,12 +3330,12 @@ deflate_adjust_costs(struct libdeflate_compressor *c,
 
 static void
 deflate_set_initial_costs(struct libdeflate_compressor *c,
-			  const u8 *block_begin, u32 block_length,
+			  u32 block_length,
 			  bool is_first_block)
 {
 	u32 lit_cost, len_sym_cost;
 
-	deflate_choose_default_litlen_costs(c, block_begin, block_length,
+	deflate_choose_default_litlen_costs(c, block_length,
 					    &lit_cost, &len_sym_cost);
 	if (is_first_block)
 		deflate_set_default_costs(c, lit_cost, len_sym_cost);
@@ -3438,6 +3470,8 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
 	 */
 	deflate_choose_all_literals(c, block_begin, block_length);
 	only_lits_cost = deflate_compute_true_cost(c);
+	/* Use the literal histogram before the optional static parse replaces it. */
+	deflate_set_initial_costs(c, block_length, is_first_block);
 
 	/*
 	 * Force the block to really end at the desired length, even if some
@@ -3465,9 +3499,6 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
 		/* Restore c->p.n.costs. */
 		c->p.n.costs = c->p.n.costs_saved;
 	}
-
-	/* Initialize c->p.n.costs with default costs. */
-	deflate_set_initial_costs(c, block_begin, block_length, is_first_block);
 
 	do {
 		/*

@@ -1,5 +1,4 @@
 //! Encode packed, deinterlaced PNG samples. Multi-byte samples are big-endian.
-use libdeflater::{CompressionLvl, Compressor};
 pub use png::{BitDepth, ColorType};
 use std::error::Error;
 mod palette;
@@ -52,6 +51,58 @@ fn prefer_sub(data: &[u8], stride: usize, height: usize, bpp: usize) -> bool {
     horizontal > vertical
 }
 
+// Fully transparent pixels may take the RGB predicted by the selected filter.
+// Their three residuals then become zero. Refilter visible neighbours against
+// the reconstructed row so every visible sample keeps its original value.
+fn filter_transparent_rgb(pixels: &[u8], stride: usize, filtered: &mut [u8]) {
+    let Some(first) = pixels.chunks_exact(4).position(|p| p[3] == 0) else {
+        return;
+    };
+    let start_row = first * 4 / stride;
+    let mut above = vec![0; stride];
+    if start_row > 0 {
+        above.copy_from_slice(&pixels[(start_row - 1) * stride..start_row * stride]);
+    }
+    let mut row = vec![0; stride];
+    for (raw, out) in pixels[start_row * stride..]
+        .chunks_exact(stride)
+        .zip(filtered[start_row * (stride + 1)..].chunks_exact_mut(stride + 1))
+    {
+        row.copy_from_slice(raw);
+        let filter = out[0];
+        let mut apply = |predict: fn(u8, u8, u8) -> u8| {
+            for x in (0..stride).step_by(4) {
+                let hidden = raw[x + 3] == 0;
+                if !hidden
+                    && (x == 0 || raw[x - 1] != 0)
+                    && above[x + 3] != 0
+                    && (x == 0 || above[x - 1] != 0)
+                {
+                    continue;
+                }
+                for i in x..x + 3 {
+                    let left = if x == 0 { 0 } else { row[i - 4] };
+                    let corner = if x == 0 { 0 } else { above[i - 4] };
+                    let prediction = predict(left, above[i], corner);
+                    if hidden {
+                        row[i] = prediction;
+                    }
+                    out[i + 1] = row[i].wrapping_sub(prediction);
+                }
+            }
+        };
+        match filter {
+            0 => apply(|_, _, _| 0),
+            1 => apply(|l, _, _| l),
+            2 => apply(|_, a, _| a),
+            3 => apply(|l, a, _| ((l as u16 + a as u16) / 2) as u8),
+            4 => apply(paeth),
+            _ => unreachable!(),
+        }
+        std::mem::swap(&mut row, &mut above);
+    }
+}
+
 fn paeth(a: u8, b: u8, c: u8) -> u8 {
     let da = (b as i16 - c as i16).abs();
     let db = (a as i16 - c as i16).abs();
@@ -98,6 +149,84 @@ fn fixed_rows<'a>(
     out
 }
 
+fn bigram_rows<'a>(data: &'a [u8], stride: usize, bpp: usize, mut prev: &'a [u8]) -> Vec<u8> {
+    let mut output = Vec::with_capacity(data.len() + data.len() / stride);
+    // A new generation counts each adjacent byte pair once per filter and row.
+    let mut seen = vec![0u16; 65_536];
+    let mut generation = 0u16;
+    let mut best = vec![0; stride + 1];
+    let mut candidate = vec![0; stride + 1];
+    for row in data.chunks_exact(stride) {
+        if row == prev {
+            output.push(2);
+            output.resize(output.len() + stride, 0);
+        } else {
+            let mut min = usize::MAX;
+            for filter in 0..5u8 {
+                if generation == u16::MAX {
+                    seen.fill(0);
+                    generation = 0;
+                }
+                generation += 1;
+                candidate[0] = filter;
+                let dst = &mut candidate[1..];
+                let prefix = bpp.min(stride);
+                match filter {
+                    0 => dst.copy_from_slice(row),
+                    1 => {
+                        dst[..prefix].copy_from_slice(&row[..prefix]);
+                        for ((out, &v), &a) in dst[prefix..].iter_mut().zip(&row[prefix..]).zip(row)
+                        {
+                            *out = v.wrapping_sub(a);
+                        }
+                    }
+                    2 => {
+                        for ((out, &v), &b) in dst.iter_mut().zip(row).zip(prev) {
+                            *out = v.wrapping_sub(b);
+                        }
+                    }
+                    3 => {
+                        for x in 0..prefix {
+                            dst[x] = row[x].wrapping_sub(prev[x] / 2);
+                        }
+                        for x in prefix..stride {
+                            dst[x] = row[x]
+                                .wrapping_sub(((row[x - bpp] as u16 + prev[x] as u16) / 2) as u8);
+                        }
+                    }
+                    _ => {
+                        for x in 0..prefix {
+                            dst[x] = row[x].wrapping_sub(prev[x]);
+                        }
+                        for x in prefix..stride {
+                            dst[x] =
+                                row[x].wrapping_sub(paeth(row[x - bpp], prev[x], prev[x - bpp]));
+                        }
+                    }
+                }
+                let mut count = 0;
+                for pair in candidate.windows(2) {
+                    let key = usize::from(u16::from_le_bytes([pair[0], pair[1]]));
+                    if seen[key] != generation {
+                        seen[key] = generation;
+                        count += 1;
+                        if count >= min {
+                            break;
+                        }
+                    }
+                }
+                if count < min {
+                    min = count;
+                    std::mem::swap(&mut candidate, &mut best);
+                }
+            }
+            output.extend_from_slice(&best);
+        }
+        prev = row;
+    }
+    output
+}
+
 fn probe_fixed(image: &Image<'_>, stride: usize, bpp: usize) -> Option<u8> {
     let height = image.height as usize;
     let budget = (image.pixels.len() / 24).clamp(2048, 16384);
@@ -116,19 +245,16 @@ fn probe_fixed(image: &Image<'_>, stride: usize, bpp: usize) -> Option<u8> {
             0,
         ));
     }
-    let mut probe = Compressor::new(CompressionLvl::new(2).unwrap());
-    let mut scratch = vec![0; probe.zlib_compress_bound(rows * (stride + 1))];
+    let mut probe = row_deflate::FilterProbe::new()?;
     for y in [height / 3, 2 * height / 3] {
         let at = y * stride;
         let band = &image.pixels[at..at + rows * stride];
         let above = &image.pixels[at - stride..at];
         let adaptive = filter_rows::<false>(band, stride, bpp, above);
-        let base = probe.zlib_compress(&adaptive, &mut scratch).ok()?;
+        let base = probe.compressed_size(&adaptive);
         candidates.retain_mut(|(filter, total)| {
             let alt = fixed_rows(band, stride, bpp, *filter, Some(above));
-            let other = probe
-                .zlib_compress(&alt, &mut scratch)
-                .expect("buffer sized with zlib_compress_bound");
+            let other = probe.compressed_size(&alt);
             *total += other;
             other + (base * 3 / 100).max(16) < base
         });
@@ -140,6 +266,84 @@ fn probe_fixed(image: &Image<'_>, stride: usize, bpp: usize) -> Option<u8> {
         .into_iter()
         .min_by_key(|&(_, total)| total)
         .map(|(filter, _)| filter)
+}
+
+fn refine_filters(
+    image: &Image<'_>,
+    stride: usize,
+    bpp: usize,
+    filtered: &mut Vec<u8>,
+    level: Level,
+) {
+    let budget = if matches!(level, Level::Max) {
+        16_384
+    } else {
+        65_536
+    };
+    let row_len = stride + 1;
+    let height = image.height as usize;
+    let (bands, rows) = if filtered.len() <= budget {
+        (1, height)
+    } else {
+        (3, budget / 3 / row_len)
+    };
+    if rows == 0 {
+        return;
+    }
+    let Some(mut probe) = row_deflate::FilterProbe::new() else {
+        return;
+    };
+    let mut current = 0;
+    let mut none = 0;
+    let starts = (0..bands).map(|band| {
+        if bands == 1 {
+            return 0;
+        }
+        ((2 * band + 1) as u64 * u64::from(image.height) / 6) as usize - rows / 2
+    });
+    for y in starts.clone() {
+        let pixels = &image.pixels[y * stride..(y + rows) * stride];
+        none += probe.compressed_size(&fixed_rows(pixels, stride, bpp, 0, None));
+        current += probe.compressed_size(&filtered[y * row_len..(y + rows) * row_len]);
+    }
+    if none + (current / 50).max(16) < current {
+        *filtered = fixed_rows(image.pixels, stride, bpp, 0, None);
+        return;
+    }
+    if matches!(level, Level::Max)
+        || image.depth != BitDepth::Eight
+        || !matches!(image.color, ColorType::Rgb | ColorType::Rgba)
+    {
+        return;
+    }
+    // Try Bigrams on mixed Up/Paeth images with few Average rows.
+    let mut counts = [0; 5];
+    for i in 0..32 {
+        let y = (u64::from(image.height) * i / 32) as usize;
+        counts[filtered[y * row_len] as usize] += 1;
+    }
+    if counts[2] < 8 || counts[4] < 8 || counts[3] > 2 {
+        return;
+    }
+    let first_row = vec![0; stride];
+    let mut bigrams = 0;
+    for y in starts {
+        let above = if y == 0 {
+            &first_row
+        } else {
+            &image.pixels[(y - 1) * stride..y * stride]
+        };
+        let pixels = &image.pixels[y * stride..(y + rows) * stride];
+        let candidate = bigram_rows(pixels, stride, bpp, above);
+        bigrams += probe.compressed_size(&candidate);
+        if bands == 1 && bigrams < current {
+            *filtered = candidate;
+            return;
+        }
+    }
+    if bigrams < current {
+        *filtered = bigram_rows(image.pixels, stride, bpp, &first_row);
+    }
 }
 
 fn exact_scores(row: &[u8], prev: &[u8], bpp: usize) -> [u64; 5] {
@@ -324,6 +528,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn transparent_residuals_preserve_visible_neighbors_across_filters() {
+        const WIDTH: usize = 6;
+        const STRIDE: usize = WIDTH * 4;
+        let mut raw = Vec::new();
+        let mut filtered = Vec::new();
+        for y in 0..6 {
+            let filter = (y + 4) % 5;
+            filtered.push(filter as u8);
+            for x in 0..WIDTH {
+                let n = (37 * x + 51 * y) as u8;
+                let alpha = if y > 0 && (x + y) % 3 == 0 {
+                    0
+                } else if x % 2 == 0 {
+                    128
+                } else {
+                    255
+                };
+                for byte in [n, n.wrapping_add(101), !n, alpha] {
+                    let i = raw.len();
+                    let left = if x > 0 { raw[i - 4] } else { 0 };
+                    let above = if y > 0 { raw[i - STRIDE] } else { 0 };
+                    let corner = if x > 0 && y > 0 {
+                        raw[i - STRIDE - 4]
+                    } else {
+                        0
+                    };
+                    let pred = match filter {
+                        0 => 0,
+                        1 => left,
+                        2 => above,
+                        3 => ((left as u16 + above as u16) / 2) as u8,
+                        _ => paeth(left, above, corner),
+                    };
+                    filtered.push(byte.wrapping_sub(pred));
+                    raw.push(byte);
+                }
+            }
+        }
+        filter_transparent_rgb(&raw, STRIDE, &mut filtered);
+        for (y, row) in raw.chunks_exact(STRIDE).enumerate() {
+            for (x, p) in row.chunks_exact(4).enumerate() {
+                if p[3] == 0 {
+                    let i = y * (STRIDE + 1) + 1 + x * 4;
+                    assert_eq!(&filtered[i..i + 3], &[0; 3]);
+                }
+            }
+        }
+        let mut png = Vec::new();
+        let mut enc = png::Encoder::new(&mut png, WIDTH as u32, 6);
+        enc.set_color(ColorType::Rgba);
+        enc.set_depth(BitDepth::Eight);
+        let mut writer = enc.write_header().unwrap();
+        let compressed = row_deflate::compress(&filtered, STRIDE + 1, 5).unwrap();
+        writer.write_chunk(png::chunk::IDAT, &compressed).unwrap();
+        writer.finish().unwrap();
+        let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+            .read_info()
+            .unwrap();
+        let mut decoded = vec![0; raw.len()];
+        reader.next_frame(&mut decoded).unwrap();
+        for (actual, original) in decoded.chunks_exact(4).zip(raw.chunks_exact(4)) {
+            assert_eq!(actual[3], original[3]);
+            if original[3] != 0 {
+                assert_eq!(actual, original);
+            }
+        }
+    }
+
+    #[test]
     fn exact_filter_costs_match_scalar_at_pixel_and_chunk_boundaries() {
         let mut state = 1u32;
         let mut byte = || {
@@ -437,10 +710,36 @@ pub fn encode(image: &Image<'_>, level: Level) -> Result<Vec<u8>, Box<dyn Error>
     let indexed = if reduce_colors
         && !(matches!(level, Level::Balanced) && image.color == ColorType::Grayscale)
     {
-        palette::try_index(&image)
+        palette::try_index(&image).or_else(|| {
+            if matches!(level, Level::NearOptimal) {
+                palette::try_gray_background(&image)
+            } else {
+                None
+            }
+        })
     } else {
         None
     };
+    let sorted = if (matches!(level, Level::NearOptimal) && image.color != ColorType::Grayscale)
+        || (matches!(level, Level::Max) && image.color == ColorType::Indexed)
+    {
+        match &indexed {
+            Some(p) if p.depth == BitDepth::Eight => {
+                palette::sort_by_luma(&p.pixels, &p.colors, &p.alpha)
+            }
+            None if image.color == ColorType::Indexed && image.depth == BitDepth::Eight => {
+                palette::sort_by_luma(
+                    image.pixels,
+                    image.palette.unwrap(),
+                    image.transparency.unwrap_or_default(),
+                )
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let indexed = sorted.or(indexed);
     let keyed = if reduce_colors && indexed.is_none() {
         transparent_rgb(&image)
     } else {
@@ -500,20 +799,26 @@ pub fn encode(image: &Image<'_>, level: Level) -> Result<Vec<u8>, Box<dyn Error>
             }
         }
         Level::High | Level::Max | Level::NearOptimal => {
-            let filtered = match probe_fixed(&image, stride, bpp) {
+            let fixed = probe_fixed(&image, stride, bpp);
+            let mut filtered = match fixed {
                 Some(filter) => fixed_rows(image.pixels, stride, bpp, filter, None),
                 None => filter_rows::<false>(image.pixels, stride, bpp, &vec![0; stride]),
             };
-            if matches!(level, Level::NearOptimal) {
-                row_deflate::compress(&filtered, stride + 1)?
-            } else {
-                let effort = if matches!(level, Level::High) { 5 } else { 8 };
-                let mut compressor = Compressor::new(CompressionLvl::new(effort).unwrap());
-                let mut output = vec![0; compressor.zlib_compress_bound(filtered.len())];
-                let len = compressor.zlib_compress(&filtered, &mut output)?;
-                output.truncate(len);
-                output
+            if matches!(level, Level::Max | Level::NearOptimal) && fixed != Some(0) {
+                refine_filters(&image, stride, bpp, &mut filtered, level);
             }
+            if matches!(level, Level::Max | Level::NearOptimal)
+                && image.color == ColorType::Rgba
+                && image.depth == BitDepth::Eight
+            {
+                filter_transparent_rgb(image.pixels, stride, &mut filtered);
+            }
+            let effort = match level {
+                Level::High => 5,
+                Level::Max => 8,
+                _ => 10,
+            };
+            row_deflate::compress(&filtered, stride + 1, effort)?
         }
     };
     let mut writer = enc.write_header()?;

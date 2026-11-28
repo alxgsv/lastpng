@@ -120,18 +120,16 @@ pub(super) fn compress(data: &[u8], row_bytes: usize, bpp: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use libdeflater::Decompressor;
+    use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit;
 
     #[test]
     fn tiny_streams_round_trip_at_match_and_block_boundaries() {
-        let mut decoder = Decompressor::new();
-        let mut buf = [0; 512];
         for n in 0..=512 {
             for period in [1, 3, 7, 19, 258, 511] {
                 let data: Vec<_> = (0..n).map(|i| ((i % period) * 149 + 144) as u8).collect();
                 let stream = compress(&data, period, 3);
-                let len = decoder.zlib_decompress(&stream, &mut buf).unwrap();
-                assert_eq!(&buf[..len], data);
+                let decoded = decompress_to_vec_zlib_with_limit(&stream, 512).unwrap();
+                assert_eq!(decoded, data);
                 assert!(stream.len() <= n + 11);
             }
         }
@@ -162,13 +160,7 @@ mod tests {
             }
             bits.bytes
                 .extend_from_slice(&adler32_slice(&plain).to_be_bytes());
-            let mut actual = vec![0; plain.len()];
-            assert_eq!(
-                Decompressor::new()
-                    .zlib_decompress(&bits.bytes, &mut actual)
-                    .unwrap(),
-                plain.len()
-            );
+            let actual = decompress_to_vec_zlib_with_limit(&bits.bytes, plain.len()).unwrap();
             assert_eq!(plain, actual);
         }
     }

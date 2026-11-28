@@ -7,7 +7,9 @@ publish = false
 [dependencies]
 adler2 = "=2.0.1"
 png = "=0.18.1"
-libdeflater = "=1.26.1"
+
+[dev-dependencies]
+miniz_oxide = "=0.9.1"
 
 [build-dependencies]
 cc = "1"

@@ -162,7 +162,7 @@ pub(super) fn compress(data: &[u8]) -> Vec<u8> {
     let end = pending | ((CODES[256] as u64) << count);
     let bytes = (count + HUFFMAN_LENGTHS[256] as u32).div_ceil(8) as usize;
     out.extend_from_slice(&end.to_le_bytes()[..bytes]);
-    out.extend_from_slice(&libdeflater::adler32(data).to_be_bytes());
+    out.extend_from_slice(&crate::row_deflate::adler32(data).to_be_bytes());
     out
 }
 
@@ -180,15 +180,10 @@ mod tests {
             data.push(255);
             data.resize(data.len() + n, 0);
         }
-        let mut decoder = libdeflater::Decompressor::new();
         for n in [1, 2, 3, 4, 32767, 32768, 32769, data.len()] {
-            let mut decoded = vec![0; n];
-            assert_eq!(
-                decoder
-                    .zlib_decompress(&compress(&data[..n]), &mut decoded)
-                    .unwrap(),
-                n
-            );
+            let decoded =
+                miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&compress(&data[..n]), n)
+                    .unwrap();
             assert_eq!(decoded, data[..n]);
         }
     }

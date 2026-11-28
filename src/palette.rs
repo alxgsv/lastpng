@@ -7,6 +7,96 @@ pub(super) struct Indexed {
     pub alpha: Vec<u8>,
 }
 
+pub(super) fn sort_by_luma(pixels: &[u8], colors: &[u8], alpha: &[u8]) -> Option<Indexed> {
+    let mut used = [false; 256];
+    for &index in pixels {
+        used[usize::from(index)] = true;
+    }
+    let entries = colors.len() / 3;
+    if used[entries..].contains(&true) {
+        return None;
+    }
+    let mut order: Vec<_> = (0..entries).filter(|&i| used[i]).collect();
+    order.sort_by_key(|&i| {
+        let rgb = &colors[3 * i..];
+        let luma = 54 * u16::from(rgb[0]) + 183 * u16::from(rgb[1]) + 19 * u16::from(rgb[2]);
+        (
+            alpha.get(i).copied().unwrap_or(255),
+            std::cmp::Reverse(luma),
+        )
+    });
+    if order.iter().copied().eq(0..entries) {
+        return None;
+    }
+    let mut lut = [0; 256];
+    let mut sorted = Vec::with_capacity(order.len() * 3);
+    let mut transparency = Vec::with_capacity(order.len());
+    for (new, old) in order.into_iter().enumerate() {
+        lut[old] = new as u8;
+        sorted.extend_from_slice(&colors[old * 3..old * 3 + 3]);
+        transparency.push(alpha.get(old).copied().unwrap_or(255));
+    }
+    while transparency.last() == Some(&255) {
+        transparency.pop();
+    }
+    Some(Indexed {
+        pixels: pixels.iter().map(|&i| lut[usize::from(i)]).collect(),
+        depth: BitDepth::Eight,
+        colors: sorted,
+        alpha: transparency,
+    })
+}
+
+pub(super) fn try_gray_background(image: &Image<'_>) -> Option<Indexed> {
+    if image.color != ColorType::Grayscale
+        || image.depth != BitDepth::Eight
+        || image.transparency.is_some()
+        || image.pixels.len() < 65_536
+    {
+        return None;
+    }
+    let w = image.width as usize;
+    let background = image.pixels[0];
+    if background < 128 || background == 255 {
+        return None;
+    }
+    // Look for light margins and brighter highlights within the page.
+    let mut edges = 0;
+    let mut same = 0;
+    let mut brighter = 0;
+    for y in 0..16 {
+        let row_y = ((2 * y + 1) * u64::from(image.height) / 32) as usize;
+        let row = &image.pixels[row_y * w..][..w];
+        edges += usize::from(row[0] == background) + usize::from(row[w - 1] == background);
+        for x in 0..16 {
+            let v = row[((2 * x + 1) * u64::from(image.width) / 32) as usize];
+            same += usize::from(v == background);
+            brighter += usize::from(v > background);
+        }
+    }
+    if edges < 24 || same < 32 || brighter < 4 {
+        return None;
+    }
+    let mut present = [false; 256];
+    for &v in image.pixels {
+        present[v as usize] = true;
+    }
+    let mut colors = vec![background; 3];
+    let mut lut = [0; 256];
+    for v in (0..=255u8).rev() {
+        if v != background && present[v as usize] {
+            lut[v as usize] = (colors.len() / 3) as u8;
+            colors.extend_from_slice(&[v; 3]);
+        }
+    }
+    Some(Indexed {
+        pixels: image.pixels.iter().map(|&v| lut[v as usize]).collect(),
+        depth: BitDepth::Eight,
+        colors,
+        alpha: Vec::new(),
+    })
+}
+
 pub(super) fn try_index(image: &Image<'_>) -> Option<Indexed> {
     if image.depth != BitDepth::Eight || image.transparency.is_some() {
         return None;
@@ -92,6 +182,42 @@ pub(super) fn try_index(image: &Image<'_>) -> Option<Indexed> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sorted_palette_preserves_partial_alpha_and_implicit_opaque_entries() {
+        let colors = [20, 30, 40, 11, 22, 33, 40, 40, 40, 220, 220, 220];
+        let indexed = sort_by_luma(&[2, 3, 0, 3], &colors, &[7, 42]).unwrap();
+        assert_eq!(indexed.colors, [20, 30, 40, 220, 220, 220, 40, 40, 40]);
+        assert_eq!(indexed.alpha, [7]);
+        assert_eq!(indexed.pixels, [2, 1, 0, 1]);
+    }
+
+    #[test]
+    fn gray_background_palette_preserves_all_shades() {
+        let mut pixels = vec![200; 256 * 256];
+        for row in pixels.chunks_exact_mut(256) {
+            for (x, byte) in row.iter_mut().enumerate().take(224).skip(64) {
+                *byte = x as u8;
+            }
+        }
+        pixels[256..512].copy_from_slice(&std::array::from_fn::<_, 256, _>(|x| x as u8));
+        let image = Image {
+            width: 256,
+            height: 256,
+            color: ColorType::Grayscale,
+            depth: BitDepth::Eight,
+            pixels: &pixels,
+            palette: None,
+            transparency: None,
+        };
+        let indexed = try_gray_background(&image).unwrap();
+        assert_eq!(indexed.colors.len(), 768);
+        assert_eq!(&indexed.colors[..3], &[200; 3]);
+        for (&index, &gray) in indexed.pixels.iter().zip(&pixels) {
+            let offset = usize::from(index) * 3;
+            assert_eq!(indexed.colors[offset..offset + 3], [gray; 3]);
+        }
+    }
 
     #[test]
     fn packs_each_odd_width_row_and_preserves_partial_alpha() {

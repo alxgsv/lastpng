@@ -1,5 +1,4 @@
-/* Private compressor symbols keep other encoders on upstream libdeflate.
- * Adler-32 uses the public function from the linked upstream library. */
+/* Private compressor symbols keep the benchmark's upstream library separate. */
 #define libdeflate_alloc_compressor lastpng_alloc_compressor
 #define libdeflate_alloc_compressor_ex lastpng_alloc_compressor_ex
 #define libdeflate_free_compressor lastpng_free_compressor
@@ -23,10 +22,20 @@ size_t lastpng_row_bound(size_t len)
 	return libdeflate_zlib_compress_bound(NULL, len);
 }
 
-size_t lastpng_compress_rows(const void *src, size_t len, size_t stride,
+/* The effort-2 filter probe only compares zlib stream lengths. */
+size_t lastpng_probe_size(struct libdeflate_compressor *c, const void *src, size_t len)
+{
+	struct deflate_output_bitstream os = {0};
+	if (len <= c->max_passthrough_size)
+		return ZLIB_MIN_OVERHEAD + 5 + len;
+	c->impl(c, src, len, &os);
+	return ZLIB_MIN_OVERHEAD + os.measured_bytes + (os.bitcount != 0);
+}
+
+size_t lastpng_compress_rows(int effort, const void *src, size_t len, size_t stride,
 			     void *dst, size_t capacity)
 {
-	struct libdeflate_compressor *c = libdeflate_alloc_compressor(10);
+	struct libdeflate_compressor *c = libdeflate_alloc_compressor(effort);
 	size_t written;
 	if (!c)
 		return 0;
