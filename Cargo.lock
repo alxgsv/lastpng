@@ -70,6 +70,7 @@ name = "lastpng"
 version = "0.1.0"
 dependencies = [
  "adler2",
+ "cc",
  "libdeflater",
  "png",
 ]
