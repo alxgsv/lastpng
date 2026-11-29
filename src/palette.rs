@@ -1,4 +1,4 @@
-use super::{BitDepth, ColorType, Image};
+use super::{BitDepth, ColorType, RowImage};
 
 pub(super) struct Indexed {
     pub pixels: Vec<u8>,
@@ -7,9 +7,9 @@ pub(super) struct Indexed {
     pub alpha: Vec<u8>,
 }
 
-pub(super) fn sort_by_luma(pixels: &[u8], colors: &[u8], alpha: &[u8]) -> Option<Indexed> {
+pub(super) fn sort_by_luma(rows: &[&[u8]], colors: &[u8], alpha: &[u8]) -> Option<Indexed> {
     let mut used = [false; 256];
-    for &index in pixels {
+    for &index in rows.iter().copied().flatten() {
         used[usize::from(index)] = true;
     }
     let entries = colors.len() / 3;
@@ -40,23 +40,31 @@ pub(super) fn sort_by_luma(pixels: &[u8], colors: &[u8], alpha: &[u8]) -> Option
         transparency.pop();
     }
     Some(Indexed {
-        pixels: pixels.iter().map(|&i| lut[usize::from(i)]).collect(),
+        pixels: remap_rows(rows, &lut),
         depth: BitDepth::Eight,
         colors: sorted,
         alpha: transparency,
     })
 }
 
-pub(super) fn try_gray_background(image: &Image<'_>) -> Option<Indexed> {
+fn remap_rows(rows: &[&[u8]], lut: &[u8; 256]) -> Vec<u8> {
+    let mut pixels = Vec::with_capacity(rows.len() * rows[0].len());
+    for row in rows {
+        pixels.extend(row.iter().map(|&v| lut[v as usize]));
+    }
+    pixels
+}
+
+pub(super) fn try_gray_background(image: &RowImage<'_>) -> Option<Indexed> {
     if image.color != ColorType::Grayscale
         || image.depth != BitDepth::Eight
         || image.transparency.is_some()
-        || image.pixels.len() < 65_536
+        || image.width as usize * (image.height as usize) < 65_536
     {
         return None;
     }
     let w = image.width as usize;
-    let background = image.pixels[0];
+    let background = image.rows[0][0];
     if background < 128 || background == 255 {
         return None;
     }
@@ -66,7 +74,7 @@ pub(super) fn try_gray_background(image: &Image<'_>) -> Option<Indexed> {
     let mut brighter = 0;
     for y in 0..16 {
         let row_y = ((2 * y + 1) * u64::from(image.height) / 32) as usize;
-        let row = &image.pixels[row_y * w..][..w];
+        let row = image.rows[row_y];
         edges += usize::from(row[0] == background) + usize::from(row[w - 1] == background);
         for x in 0..16 {
             let v = row[((2 * x + 1) * u64::from(image.width) / 32) as usize];
@@ -78,7 +86,7 @@ pub(super) fn try_gray_background(image: &Image<'_>) -> Option<Indexed> {
         return None;
     }
     let mut present = [false; 256];
-    for &v in image.pixels {
+    for &v in image.rows.iter().copied().flatten() {
         present[v as usize] = true;
     }
     let mut colors = vec![background; 3];
@@ -90,14 +98,14 @@ pub(super) fn try_gray_background(image: &Image<'_>) -> Option<Indexed> {
         }
     }
     Some(Indexed {
-        pixels: image.pixels.iter().map(|&v| lut[v as usize]).collect(),
+        pixels: remap_rows(image.rows, &lut),
         depth: BitDepth::Eight,
         colors,
         alpha: Vec::new(),
     })
 }
 
-pub(super) fn try_index(image: &Image<'_>) -> Option<Indexed> {
+pub(super) fn try_index(image: &RowImage<'_>) -> Option<Indexed> {
     if image.depth != BitDepth::Eight || image.transparency.is_some() {
         return None;
     }
@@ -107,7 +115,7 @@ pub(super) fn try_index(image: &Image<'_>) -> Option<Indexed> {
         ColorType::Rgb | ColorType::Rgba => 256,
         _ => return None,
     };
-    let count = image.pixels.len() / channels;
+    let count = image.width as usize * image.height as usize;
     if count < 256 {
         return None;
     }
@@ -116,7 +124,12 @@ pub(super) fn try_index(image: &Image<'_>) -> Option<Indexed> {
     let mut keys = [0u32; 256];
     let mut slots = [u16::MAX; 512];
     let mut indices = Vec::with_capacity(count.min(16384));
-    for p in image.pixels.chunks_exact(channels) {
+    let step = if image.layout == crate::PixelLayout::Rgbx {
+        4
+    } else {
+        channels
+    };
+    for p in image.rows.iter().flat_map(|row| row.chunks_exact(step)) {
         let rgba = match channels {
             1 => [p[0], p[0], p[0], 255],
             3 => [p[0], p[1], p[2], 255],
@@ -186,7 +199,7 @@ mod tests {
     #[test]
     fn sorted_palette_preserves_partial_alpha_and_implicit_opaque_entries() {
         let colors = [20, 30, 40, 11, 22, 33, 40, 40, 40, 220, 220, 220];
-        let indexed = sort_by_luma(&[2, 3, 0, 3], &colors, &[7, 42]).unwrap();
+        let indexed = sort_by_luma(&[&[2, 3, 0, 3]], &colors, &[7, 42]).unwrap();
         assert_eq!(indexed.colors, [20, 30, 40, 220, 220, 220, 40, 40, 40]);
         assert_eq!(indexed.alpha, [7]);
         assert_eq!(indexed.pixels, [2, 1, 0, 1]);
@@ -201,12 +214,13 @@ mod tests {
             }
         }
         pixels[256..512].copy_from_slice(&std::array::from_fn::<_, 256, _>(|x| x as u8));
-        let image = Image {
+        let image = RowImage {
             width: 256,
             height: 256,
             color: ColorType::Grayscale,
             depth: BitDepth::Eight,
-            pixels: &pixels,
+            layout: crate::PixelLayout::Packed,
+            rows: &pixels.chunks_exact(256).collect::<Vec<_>>(),
             palette: None,
             transparency: None,
         };
@@ -233,12 +247,13 @@ mod tests {
             })
             .flatten()
             .collect();
-        let indexed = try_index(&Image {
+        let indexed = try_index(&RowImage {
             width: 5,
             height: 52,
             color: ColorType::Rgba,
             depth: BitDepth::Eight,
-            pixels: &pixels,
+            layout: crate::PixelLayout::Packed,
+            rows: &pixels.chunks_exact(20).collect::<Vec<_>>(),
             palette: None,
             transparency: None,
         })
@@ -254,12 +269,13 @@ mod tests {
         let mut pixels: Vec<_> = (0..=255).flat_map(|v| [0, 1, v]).collect();
         pixels.extend([1, 1, 1]);
         for width in [256, 257] {
-            let indexed = try_index(&Image {
+            let indexed = try_index(&RowImage {
                 width,
                 height: 1,
                 color: ColorType::Rgb,
                 depth: BitDepth::Eight,
-                pixels: &pixels[..width as usize * 3],
+                layout: crate::PixelLayout::Packed,
+                rows: &[&pixels[..width as usize * 3]],
                 palette: None,
                 transparency: None,
             });

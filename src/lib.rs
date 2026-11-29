@@ -1,7 +1,20 @@
-//! Encode packed, deinterlaced PNG samples. Multi-byte samples are big-endian.
+//! Encode deinterlaced PNG samples from contiguous buffers or separately stored rows.
+//! Multi-byte samples are big-endian.
+//!
+//! ```
+//! use lastpng::{BitDepth, ColorType, Encoder, Level, PixelFormat, PixelLayout};
+//!
+//! let format = PixelFormat::new(ColorType::Rgb, BitDepth::Eight, PixelLayout::Rgbx);
+//! let encoder = Encoder::from_buffer(1, 1, format, &[15, 42, 63, 0], Level::Fast)?;
+//! let mut bytes = Vec::new(); // A File or another Write works here too.
+//! encoder.write_png(&mut bytes)?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 pub use png::{BitDepth, ColorType};
 use std::error::Error;
 pub mod deflate;
+mod encode;
+pub use encode::*;
 mod palette;
 pub(crate) mod row_deflate;
 pub(crate) mod row_model;
@@ -9,12 +22,103 @@ mod tiny;
 mod ultrafast;
 
 #[derive(Clone, Copy)]
-pub struct Image<'a> {
+pub struct PixelFormat<'a> {
+    pub color: ColorType,
+    pub depth: BitDepth,
+    pub layout: PixelLayout,
+    /// RGB triples for PLTE, if present.
+    pub palette: Option<&'a [u8]>,
+    /// PNG tRNS payload, if present.
+    pub transparency: Option<&'a [u8]>,
+}
+
+impl PixelFormat<'_> {
+    pub fn new(color: ColorType, depth: BitDepth, layout: PixelLayout) -> Self {
+        Self {
+            color,
+            depth,
+            layout,
+            palette: None,
+            transparency: None,
+        }
+    }
+}
+
+/// Byte order of the input pixels. Padding bytes have no effect on the PNG.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelLayout {
+    /// Tightly packed PNG samples, with 16-bit samples in big-endian order.
+    Packed,
+    /// Pillow RGB: four bytes per pixel, with RGB in bytes 0, 1 and 2.
+    Rgbx,
+    /// Pillow LA: four bytes per pixel, with luminance in byte 0 and alpha in byte 3.
+    Lxxa,
+}
+
+impl PixelLayout {
+    fn pack<'a>(self, raw: &'a [u8], buffer: &'a mut Vec<u8>) -> &'a [u8] {
+        match self {
+            Self::Packed => return raw,
+            Self::Rgbx => {
+                buffer.resize(raw.len() / 4 * 3, 0);
+                for (dst, &[r, g, b, _]) in buffer
+                    .as_chunks_mut::<3>()
+                    .0
+                    .iter_mut()
+                    .zip(raw.as_chunks::<4>().0)
+                {
+                    *dst = [r, g, b];
+                }
+            }
+            Self::Lxxa => {
+                buffer.resize(raw.len() / 2, 0);
+                for (dst, &[l, _, _, a]) in buffer
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(raw.as_chunks::<4>().0)
+                {
+                    *dst = [l, a];
+                }
+            }
+        }
+        buffer
+    }
+
+    // The initial previous row is already packed, including at probe band boundaries.
+    fn visit_rows(
+        self,
+        rows: &[&[u8]],
+        first_above: &[u8],
+        mut visit: impl FnMut(usize, &[u8], &[u8]),
+    ) {
+        if self == Self::Packed {
+            let mut above = first_above;
+            for (y, &row) in rows.iter().enumerate() {
+                visit(y, row, above);
+                above = row;
+            }
+        } else {
+            let mut previous = Vec::new();
+            let mut current = Vec::new();
+            for (y, &raw) in rows.iter().enumerate() {
+                let row = self.pack(raw, &mut current);
+                visit(y, row, if y == 0 { first_above } else { &previous });
+                std::mem::swap(&mut previous, &mut current);
+            }
+        }
+    }
+}
+
+/// Each slice is one input row, in top-to-bottom order.
+#[derive(Clone, Copy)]
+pub(crate) struct RowImage<'a> {
     pub width: u32,
     pub height: u32,
     pub color: ColorType,
     pub depth: BitDepth,
-    pub pixels: &'a [u8],
+    pub layout: PixelLayout,
+    pub rows: &'a [&'a [u8]],
     /// RGB triples for PLTE, if present.
     pub palette: Option<&'a [u8]>,
     /// PNG tRNS payload, if present.
@@ -33,22 +137,29 @@ pub enum Level {
 
 // Compare exact horizontal and vertical matches in bounded windows. Runs of
 // equal predictor bytes become zeros, the matches that fdeflate can encode.
-fn prefer_sub(data: &[u8], stride: usize, height: usize, bpp: usize) -> bool {
+fn prefer_sub(
+    layout: PixelLayout,
+    data: &[&[u8]],
+    stride: usize,
+    height: usize,
+    bpp: usize,
+) -> bool {
     let mut horizontal = 0;
     let mut vertical = 0;
     let rows = height.min(8);
     for i in 0..rows {
         let y = (2 * i + 1) * height / (2 * rows);
-        let row = &data[y * stride..][..stride];
+        let row = data[y];
         let start = bpp.min(stride) + (stride.saturating_sub(bpp + 32)) * i / rows;
         for x in start..(start + 32).min(stride) {
-            horizontal += usize::from(row[x] == row[x - bpp]);
-            let above = if y == 0 {
-                0
-            } else {
-                data[(y - 1) * stride + x]
+            let offset = |i: usize| match layout {
+                PixelLayout::Packed => i,
+                PixelLayout::Rgbx => i / 3 * 4 + i % 3,
+                PixelLayout::Lxxa => i / 2 * 4 + (i % 2) * 3,
             };
-            vertical += usize::from(row[x] == above);
+            horizontal += usize::from(row[offset(x)] == row[offset(x - bpp)]);
+            let above = if y == 0 { 0 } else { data[y - 1][offset(x)] };
+            vertical += usize::from(row[offset(x)] == above);
         }
     }
     horizontal > vertical
@@ -57,18 +168,21 @@ fn prefer_sub(data: &[u8], stride: usize, height: usize, bpp: usize) -> bool {
 // Fully transparent pixels may take the RGB predicted by the selected filter.
 // Their three residuals then become zero. Refilter visible neighbours against
 // the reconstructed row so every visible sample keeps its original value.
-fn filter_transparent_rgb(pixels: &[u8], stride: usize, filtered: &mut [u8]) {
-    let Some(first) = pixels.chunks_exact(4).position(|p| p[3] == 0) else {
+fn filter_transparent_rgb(pixels: &[&[u8]], stride: usize, filtered: &mut [u8]) {
+    let Some(start_row) = pixels
+        .iter()
+        .position(|row| row.chunks_exact(4).any(|p| p[3] == 0))
+    else {
         return;
     };
-    let start_row = first * 4 / stride;
     let mut above = vec![0; stride];
     if start_row > 0 {
-        above.copy_from_slice(&pixels[(start_row - 1) * stride..start_row * stride]);
+        above.copy_from_slice(pixels[start_row - 1]);
     }
     let mut row = vec![0; stride];
-    for (raw, out) in pixels[start_row * stride..]
-        .chunks_exact(stride)
+    for (raw, out) in pixels[start_row..]
+        .iter()
+        .copied()
         .zip(filtered[start_row * (stride + 1)..].chunks_exact_mut(stride + 1))
     {
         row.copy_from_slice(raw);
@@ -119,37 +233,60 @@ pub(crate) fn paeth(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
-fn fixed_rows<'a>(
-    data: &'a [u8],
+fn fixed_rows(
+    layout: PixelLayout,
+    data: &[&[u8]],
     stride: usize,
     bpp: usize,
     filter: u8,
-    mut above: Option<&'a [u8]>,
+    above: Option<&[u8]>,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() + data.len() / stride);
-    for row in data.chunks_exact(stride) {
-        out.push(filter);
-        match filter {
-            0 => out.extend_from_slice(row),
-            1 => {
-                let first = bpp.min(stride);
-                out.extend_from_slice(&row[..first]);
-                out.extend(
-                    row[first..]
-                        .iter()
-                        .zip(row)
-                        .map(|(v, a)| v.wrapping_sub(*a)),
-                );
-            }
-            2 => match above {
-                Some(prev) => out.extend(row.iter().zip(prev).map(|(v, b)| v.wrapping_sub(*b))),
-                None => out.extend_from_slice(row),
-            },
-            _ => unreachable!(),
-        }
-        above = Some(row);
-    }
+    let mut out = Vec::with_capacity(data.len() * (stride + 1));
+    layout.visit_rows(data, above.unwrap_or_default(), |_, row, prev| {
+        append_fixed_row(&mut out, row, prev, bpp, filter);
+    });
     out
+}
+
+fn append_fixed_row(out: &mut Vec<u8>, row: &[u8], prev: &[u8], bpp: usize, filter: u8) {
+    out.push(filter);
+    match filter {
+        0 => out.extend_from_slice(row),
+        1 => {
+            let first = bpp.min(row.len());
+            out.extend_from_slice(&row[..first]);
+            out.extend(
+                row[first..]
+                    .iter()
+                    .zip(row)
+                    .map(|(v, a)| v.wrapping_sub(*a)),
+            );
+        }
+        2 if prev.is_empty() => out.extend_from_slice(row),
+        2 => out.extend(row.iter().zip(prev).map(|(v, b)| v.wrapping_sub(*b))),
+        _ => unreachable!(),
+    }
+}
+
+fn compress_fastest(image: &RowImage<'_>, stride: usize, bpp: usize, filter: u8) -> Vec<u8> {
+    let row_len = stride + 1;
+    let size = row_len * image.rows.len();
+    let mut compressor = ultrafast::Compressor::new(size);
+    let block = ultrafast::BLOCK_BYTES;
+    let mut filtered = Vec::with_capacity(size.min(block + row_len - 1));
+    image.layout.visit_rows(image.rows, &[], |_, row, prev| {
+        append_fixed_row(&mut filtered, row, prev, bpp, filter);
+        if filtered.len() >= block {
+            let end = filtered.len() / block * block;
+            compressor.write(&filtered[..end]);
+            filtered.copy_within(end.., 0);
+            filtered.truncate(filtered.len() - end);
+        }
+    });
+    if !filtered.is_empty() {
+        compressor.write(&filtered);
+    }
+    compressor.finish()
 }
 
 // Filter a complete row or just the span sampled by the row model.
@@ -198,14 +335,20 @@ pub(crate) fn filter_span(
     }
 }
 
-fn bigram_rows<'a>(data: &'a [u8], stride: usize, bpp: usize, mut prev: &'a [u8]) -> Vec<u8> {
-    let mut output = Vec::with_capacity(data.len() + data.len() / stride);
+fn bigram_rows(
+    layout: PixelLayout,
+    data: &[&[u8]],
+    stride: usize,
+    bpp: usize,
+    above: &[u8],
+) -> Vec<u8> {
+    let mut output = Vec::with_capacity(data.len() * (stride + 1));
     // A new generation counts each adjacent byte pair once per filter and row.
     let mut seen = vec![0u16; 65_536];
     let mut generation = 0u16;
     let mut best = vec![0; stride + 1];
     let mut candidate = vec![0; stride + 1];
-    for row in data.chunks_exact(stride) {
+    layout.visit_rows(data, above, |_, row, prev| {
         if row == prev {
             output.push(2);
             output.resize(output.len() + stride, 0);
@@ -238,14 +381,13 @@ fn bigram_rows<'a>(data: &'a [u8], stride: usize, bpp: usize, mut prev: &'a [u8]
             }
             output.extend_from_slice(&best);
         }
-        prev = row;
-    }
+    });
     output
 }
 
-fn probe_fixed(image: &Image<'_>, stride: usize, bpp: usize) -> Option<u8> {
+fn probe_fixed(image: &RowImage<'_>, stride: usize, bpp: usize) -> Option<u8> {
     let height = image.height as usize;
-    let budget = (image.pixels.len() / 24).clamp(2048, 16384);
+    let budget = (stride * height / 24).clamp(2048, 16384);
     let rows = (budget / (stride + 1)).min(height / 4);
     if rows < 2 {
         return None;
@@ -253,7 +395,7 @@ fn probe_fixed(image: &Image<'_>, stride: usize, bpp: usize) -> Option<u8> {
     let mut candidates = vec![(0, 0)];
     if image.depth as u8 >= 8 && image.color != ColorType::Indexed {
         candidates.push((
-            if prefer_sub(image.pixels, stride, height, bpp) {
+            if prefer_sub(image.layout, image.rows, stride, height, bpp) {
                 1
             } else {
                 2
@@ -263,13 +405,13 @@ fn probe_fixed(image: &Image<'_>, stride: usize, bpp: usize) -> Option<u8> {
     }
     let mut probe = row_deflate::FilterProbe::new()?;
     for y in [height / 3, 2 * height / 3] {
-        let at = y * stride;
-        let band = &image.pixels[at..at + rows * stride];
-        let above = &image.pixels[at - stride..at];
-        let adaptive = filter_rows::<false>(band, stride, bpp, above);
+        let band = &image.rows[y..y + rows];
+        let mut scratch = Vec::new();
+        let above = image.layout.pack(image.rows[y - 1], &mut scratch);
+        let adaptive = filter_rows::<false>(image.layout, band, stride, bpp, above);
         let base = probe.compressed_size(&adaptive);
         candidates.retain_mut(|(filter, total)| {
-            let alt = fixed_rows(band, stride, bpp, *filter, Some(above));
+            let alt = fixed_rows(image.layout, band, stride, bpp, *filter, Some(above));
             let other = probe.compressed_size(&alt);
             *total += other;
             other + (base * 3 / 100).max(16) < base
@@ -285,7 +427,7 @@ fn probe_fixed(image: &Image<'_>, stride: usize, bpp: usize) -> Option<u8> {
 }
 
 fn refine_filters(
-    image: &Image<'_>,
+    image: &RowImage<'_>,
     stride: usize,
     bpp: usize,
     filtered: &mut Vec<u8>,
@@ -318,12 +460,12 @@ fn refine_filters(
         ((2 * band + 1) as u64 * u64::from(image.height) / 6) as usize - rows / 2
     });
     for y in starts.clone() {
-        let pixels = &image.pixels[y * stride..(y + rows) * stride];
-        none += probe.compressed_size(&fixed_rows(pixels, stride, bpp, 0, None));
+        let pixels = &image.rows[y..y + rows];
+        none += probe.compressed_size(&fixed_rows(image.layout, pixels, stride, bpp, 0, None));
         current += probe.compressed_size(&filtered[y * row_len..(y + rows) * row_len]);
     }
     if none + (current / 50).max(16) < current {
-        *filtered = fixed_rows(image.pixels, stride, bpp, 0, None);
+        *filtered = fixed_rows(image.layout, image.rows, stride, bpp, 0, None);
         return;
     }
     if matches!(level, Level::High)
@@ -344,13 +486,14 @@ fn refine_filters(
     let first_row = vec![0; stride];
     let mut bigrams = 0;
     for y in starts {
+        let mut scratch = Vec::new();
         let above = if y == 0 {
             &first_row
         } else {
-            &image.pixels[(y - 1) * stride..y * stride]
+            image.layout.pack(image.rows[y - 1], &mut scratch)
         };
-        let pixels = &image.pixels[y * stride..(y + rows) * stride];
-        let candidate = bigram_rows(pixels, stride, bpp, above);
+        let pixels = &image.rows[y..y + rows];
+        let candidate = bigram_rows(image.layout, pixels, stride, bpp, above);
         bigrams += probe.compressed_size(&candidate);
         if bands == 1 && bigrams < current {
             *filtered = candidate;
@@ -358,7 +501,7 @@ fn refine_filters(
         }
     }
     if bigrams < current {
-        *filtered = bigram_rows(image.pixels, stride, bpp, &first_row);
+        *filtered = bigram_rows(image.layout, image.rows, stride, bpp, &first_row);
     }
 }
 
@@ -402,14 +545,15 @@ fn exact_scores(row: &[u8], prev: &[u8], bpp: usize) -> [u64; 5] {
     total
 }
 
-fn filter_rows<'a, const SAMPLED: bool>(
-    data: &'a [u8],
+fn filter_rows<const SAMPLED: bool>(
+    layout: PixelLayout,
+    data: &[&[u8]],
     stride: usize,
     bpp: usize,
-    mut prev: &'a [u8],
+    above: &[u8],
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() + data.len() / stride);
-    for (y, row) in data.chunks_exact(stride).enumerate() {
+    let mut out = Vec::with_capacity(data.len() * (stride + 1));
+    layout.visit_rows(data, above, |y, row, prev| {
         if row == prev {
             out.push(2);
             out.resize(out.len() + stride, 0);
@@ -459,24 +603,26 @@ fn filter_rows<'a, const SAMPLED: bool>(
                 })),
             }
         }
-        prev = row;
-    }
+    });
     out
 }
 
-fn reduce(image: &Image<'_>) -> Option<(ColorType, BitDepth, Vec<u8>)> {
+fn reduce(image: &RowImage<'_>) -> Option<(ColorType, BitDepth, Vec<u8>)> {
     if image.depth != BitDepth::Eight || image.transparency.is_some() {
         return None;
     }
-    let data = image.pixels;
+    let data = image.rows;
     match image.color {
         ColorType::Grayscale => {
-            if !data.iter().all(|&v| v == 0 || v == 255) {
+            if !data
+                .iter()
+                .all(|row| row.iter().all(|&v| v == 0 || v == 255))
+            {
                 return None;
             }
             let width = image.width as usize;
             let mut packed = Vec::with_capacity(width.div_ceil(8) * image.height as usize);
-            for row in data.chunks_exact(width) {
+            for row in data {
                 for group in row.chunks(8) {
                     let mut byte = 0;
                     for (i, v) in group.iter().enumerate() {
@@ -489,7 +635,12 @@ fn reduce(image: &Image<'_>) -> Option<(ColorType, BitDepth, Vec<u8>)> {
         }
         ColorType::Rgba | ColorType::Rgb => {
             let channels = image.color.samples();
-            let pixels = data.chunks_exact(channels);
+            let step = if image.layout == PixelLayout::Rgbx {
+                4
+            } else {
+                channels
+            };
+            let pixels = data.iter().flat_map(|row| row.chunks_exact(step));
             if channels == 4 && !pixels.clone().all(|p| p[3] == 255) {
                 return None;
             }
@@ -501,7 +652,7 @@ fn reduce(image: &Image<'_>) -> Option<(ColorType, BitDepth, Vec<u8>)> {
                 ));
             }
             if channels == 4 {
-                let mut rgb = Vec::with_capacity(pixels.len() * 3);
+                let mut rgb = Vec::with_capacity(image.width as usize * image.height as usize * 3);
                 for p in pixels {
                     rgb.extend_from_slice(&p[..3]);
                 }
@@ -513,13 +664,13 @@ fn reduce(image: &Image<'_>) -> Option<(ColorType, BitDepth, Vec<u8>)> {
     }
 }
 
-fn transparent_rgb(image: &Image<'_>) -> Option<(Vec<u8>, [u8; 6])> {
+fn transparent_rgb(image: &RowImage<'_>) -> Option<(Vec<u8>, [u8; 6])> {
     if image.color != ColorType::Rgba || image.depth != BitDepth::Eight {
         return None;
     }
     let mut gray_used = [false; 256];
     let mut transparent = false;
-    for p in image.pixels.chunks_exact(4) {
+    for p in image.rows.iter().flat_map(|row| row.chunks_exact(4)) {
         match p[3] {
             0 => transparent = true,
             255 if p[0] == p[1] && p[1] == p[2] => gray_used[p[0] as usize] = true,
@@ -532,8 +683,8 @@ fn transparent_rgb(image: &Image<'_>) -> Option<(Vec<u8>, [u8; 6])> {
     }
     let key = gray_used.iter().position(|&used| !used)? as u8;
     let replacement = [key; 3];
-    let mut rgb = Vec::with_capacity(image.pixels.len() / 4 * 3);
-    for p in image.pixels.chunks_exact(4) {
+    let mut rgb = Vec::with_capacity(image.width as usize * image.height as usize * 3);
+    for p in image.rows.iter().flat_map(|row| row.chunks_exact(4)) {
         rgb.extend_from_slice(if p[3] == 0 { &replacement } else { &p[..3] });
     }
     Some((rgb, [0, key, 0, key, 0, key]))
@@ -542,6 +693,232 @@ fn transparent_rgb(image: &Image<'_>) -> Option<(Vec<u8>, [u8; 6])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn png_bytes(encoder: Result<Encoder<'_>, Box<dyn Error>>) -> Result<Vec<u8>, Box<dyn Error>> {
+        let mut png = Vec::new();
+        encoder?.write_png(&mut png)?;
+        Ok(png)
+    }
+
+    #[test]
+    fn fastest_batches_preserve_fixed_filter_stream_at_block_boundaries() {
+        let block = ultrafast::BLOCK_BYTES;
+        for stride in [127, block - 2, block - 1, block, 2 * block + 3] {
+            let height = (3 * block / stride + 2) as u32;
+            let pixels: Vec<_> = (0..stride * height as usize)
+                .map(|i| if i % 521 < 300 { 0 } else { (i * 7) as u8 })
+                .collect();
+            let rows = packed_rows(&pixels, height as usize);
+            let image = RowImage {
+                width: stride as u32,
+                height,
+                color: ColorType::Grayscale,
+                depth: BitDepth::Eight,
+                layout: PixelLayout::Packed,
+                rows: &rows,
+                palette: None,
+                transparency: None,
+            };
+            for filter in [1, 2] {
+                let filtered = fixed_rows(image.layout, &rows, stride, 1, filter, None);
+                assert_eq!(
+                    compress_fastest(&image, stride, 1, filter),
+                    ultrafast::compress(&filtered)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_format_and_idat_chunks_match_the_full_png() {
+        let pixels = [[10, 20, 30, 0], [60, 70, 80, 255]].repeat(128);
+        let format = PixelFormat::new(ColorType::Rgba, BitDepth::Eight, PixelLayout::Packed);
+        let prepare = || Encoder::from_buffer(32, 8, format, pixels.as_flattened(), Level::Fast);
+        let encoder = prepare().unwrap();
+        let info = encoder.output_info();
+        assert_eq!((info.width, info.height), (32, 8));
+        assert_eq!(
+            (info.color, info.depth),
+            (ColorType::Indexed, BitDepth::One)
+        );
+        assert_eq!(info.palette.as_deref(), Some(&[0, 0, 0, 60, 70, 80][..]));
+        assert_eq!(info.transparency.as_deref(), Some(&[0][..]));
+        let mut png = Vec::new();
+        encoder.write_png(&mut png).unwrap();
+        let mut idat = Vec::new();
+        prepare().unwrap().write_idat_chunks(&mut idat).unwrap();
+        let mut expected_idat = Vec::new();
+        let mut chunks = &png[8..];
+        while !chunks.is_empty() {
+            let len = u32::from_be_bytes(chunks[..4].try_into().unwrap()) as usize;
+            if &chunks[4..8] == b"IDAT" {
+                expected_idat.extend_from_slice(&chunks[..len + 12]);
+            }
+            chunks = &chunks[len + 12..];
+        }
+        assert!(idat.len() > 12);
+        assert_eq!(idat, expected_idat);
+        let mut short = [0; 2];
+        assert!(prepare().unwrap().write_png(&mut short[..]).is_err());
+        assert!(
+            prepare()
+                .unwrap()
+                .write_idat_chunks(&mut short[..])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn separately_stored_rows_match_contiguous_input_at_every_level() {
+        let storage: Vec<Vec<u8>> = (0..19)
+            .map(|y| (0..41 * 3).map(|x| (x * 17 + y * 31) as u8).collect())
+            .collect();
+        let rows: Vec<_> = storage.iter().rev().map(Vec::as_slice).collect();
+        let pixels = rows.concat();
+        let format = PixelFormat::new(ColorType::Rgb, BitDepth::Eight, PixelLayout::Packed);
+        for level in [
+            Level::Fastest,
+            Level::Fast,
+            Level::Balanced,
+            Level::High,
+            Level::Higher,
+            Level::MaxEffort,
+        ] {
+            assert_eq!(
+                png_bytes(Encoder::from_rows(41, 19, format, &rows, level)).unwrap(),
+                png_bytes(Encoder::from_buffer(41, 19, format, &pixels, level)).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn pillow_buffers_and_rows_match_packed_samples_at_every_level() {
+        let width = 173;
+        let height = 21;
+        for (layout, color, gray, indexed) in [
+            (PixelLayout::Rgbx, ColorType::Rgb, false, false),
+            (PixelLayout::Rgbx, ColorType::Rgb, true, false),
+            (PixelLayout::Rgbx, ColorType::Rgb, false, true),
+            (PixelLayout::Lxxa, ColorType::GrayscaleAlpha, false, false),
+        ] {
+            let mut physical = Vec::new();
+            let mut packed = Vec::new();
+            for y in 0..height {
+                for x in 0..width {
+                    let v = if indexed {
+                        (x % 7) as u8
+                    } else {
+                        (7 * x + y / 2) as u8
+                    };
+                    let padding = (31 * x + 17 * y) as u8;
+                    if layout == PixelLayout::Rgbx {
+                        let g = if gray { v } else { v.wrapping_mul(3) };
+                        let b = if gray || indexed {
+                            v
+                        } else {
+                            (x * (y / 2)) as u8
+                        };
+                        physical.extend_from_slice(&[v, g, b, padding]);
+                        packed.extend_from_slice(&[v, g, b]);
+                    } else {
+                        let alpha = (x + y / 2) as u8;
+                        physical.extend_from_slice(&[v, padding, !padding, alpha]);
+                        packed.extend_from_slice(&[v, alpha]);
+                    }
+                }
+            }
+            let format = PixelFormat::new(color, BitDepth::Eight, layout);
+            let packed_format = PixelFormat {
+                layout: PixelLayout::Packed,
+                ..format
+            };
+            let rows = packed_rows(&physical, height as usize);
+            let reference = packed_rows(&packed, height as usize);
+            for level in [
+                Level::Fastest,
+                Level::Fast,
+                Level::Balanced,
+                Level::High,
+                Level::Higher,
+                Level::MaxEffort,
+            ] {
+                let expected = png_bytes(Encoder::from_rows(
+                    width,
+                    height,
+                    packed_format,
+                    &reference,
+                    level,
+                ))
+                .unwrap();
+                assert_eq!(
+                    png_bytes(Encoder::from_rows(width, height, format, &rows, level)).unwrap(),
+                    expected
+                );
+                assert_eq!(
+                    png_bytes(Encoder::from_buffer(
+                        width, height, format, &physical, level
+                    ))
+                    .unwrap(),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn padded_layouts_require_matching_format_and_four_bytes_per_pixel() {
+        let rgb = PixelFormat::new(ColorType::Rgb, BitDepth::Eight, PixelLayout::Rgbx);
+        for (format, pixels) in [
+            (rgb, &[1, 2, 3][..]),
+            (rgb, &[1, 2, 3, 4, 5]),
+            (
+                PixelFormat {
+                    depth: BitDepth::Sixteen,
+                    ..rgb
+                },
+                &[1, 2, 3, 4],
+            ),
+            (
+                PixelFormat {
+                    color: ColorType::Rgba,
+                    ..rgb
+                },
+                &[1, 2, 3, 4],
+            ),
+            (
+                PixelFormat {
+                    layout: PixelLayout::Lxxa,
+                    ..rgb
+                },
+                &[1, 2, 3, 4],
+            ),
+        ] {
+            assert!(Encoder::from_rows(1, 1, format, &[pixels], Level::Fastest).is_err());
+            assert!(Encoder::from_buffer(1, 1, format, pixels, Level::Fastest).is_err());
+        }
+    }
+
+    #[test]
+    fn packed_rows_require_the_exact_row_count_and_each_row_length() {
+        let format = PixelFormat::new(ColorType::Grayscale, BitDepth::One, PixelLayout::Packed);
+        assert!(
+            png_bytes(Encoder::from_rows(
+                9,
+                2,
+                format,
+                &[&[0, 128], &[128, 0]],
+                Level::Fastest
+            ))
+            .is_ok()
+        );
+        for rows in [
+            &[&[0, 0][..]][..],
+            &[&[0], &[0, 0, 0]],
+            &[&[0, 0], &[0, 0], &[0, 0]],
+        ] {
+            assert!(Encoder::from_rows(9, 2, format, rows, Level::Fastest).is_err());
+        }
+    }
 
     #[test]
     fn max_effort_uses_the_embedded_filters_on_mixed_rows() {
@@ -555,16 +932,15 @@ mod tests {
                 })
             })
             .collect();
-        let image = Image {
-            width: 96,
-            height: 32,
-            color: ColorType::Grayscale,
-            depth: BitDepth::Eight,
-            pixels: &pixels,
-            palette: None,
-            transparency: None,
-        };
-        let png = encode(&image, Level::MaxEffort).unwrap();
+        let format = PixelFormat::new(ColorType::Grayscale, BitDepth::Eight, PixelLayout::Packed);
+        let png = png_bytes(Encoder::from_buffer(
+            96,
+            32,
+            format,
+            &pixels,
+            Level::MaxEffort,
+        ))
+        .unwrap();
         let mut idat = Vec::new();
         let mut chunks = &png[8..];
         while !chunks.is_empty() {
@@ -599,18 +975,14 @@ mod tests {
                 ]);
             }
         }
-        let png = encode(
-            &Image {
-                width: 96,
-                height: 32,
-                color: ColorType::Rgba,
-                depth: BitDepth::Eight,
-                pixels: &pixels,
-                palette: None,
-                transparency: None,
-            },
+        let format = PixelFormat::new(ColorType::Rgba, BitDepth::Eight, PixelLayout::Packed);
+        let png = png_bytes(Encoder::from_buffer(
+            96,
+            32,
+            format,
+            &pixels,
             Level::MaxEffort,
-        )
+        ))
         .unwrap();
         let mut reader = png::Decoder::new(std::io::Cursor::new(&png))
             .read_info()
@@ -665,7 +1037,11 @@ mod tests {
                 }
             }
         }
-        filter_transparent_rgb(&raw, STRIDE, &mut filtered);
+        filter_transparent_rgb(
+            &raw.chunks_exact(STRIDE).collect::<Vec<_>>(),
+            STRIDE,
+            &mut filtered,
+        );
         for (y, row) in raw.chunks_exact(STRIDE).enumerate() {
             for (x, p) in row.chunks_exact(4).enumerate() {
                 if p[3] == 0 {
@@ -723,12 +1099,13 @@ mod tests {
 
     #[test]
     fn transparent_key_avoids_opaque_colors_and_preserves_partial_alpha() {
-        let image = Image {
+        let image = RowImage {
             width: 3,
             height: 1,
             color: ColorType::Rgba,
             depth: BitDepth::Eight,
-            pixels: &[0, 0, 0, 255, 1, 1, 1, 0, 2, 2, 2, 255],
+            layout: PixelLayout::Packed,
+            rows: &[&[0, 0, 0, 255, 1, 1, 1, 0, 2, 2, 2, 255]],
             palette: None,
             transparency: None,
         };
@@ -736,9 +1113,9 @@ mod tests {
         assert_eq!(pixels, [0, 0, 0, 1, 1, 1, 2, 2, 2]);
         assert_eq!(key, [0, 1, 0, 1, 0, 1]);
         assert!(
-            transparent_rgb(&Image {
+            transparent_rgb(&RowImage {
                 width: 1,
-                pixels: &[0, 0, 0, 254],
+                rows: &[&[0, 0, 0, 254]],
                 ..image
             })
             .is_none()
@@ -746,9 +1123,9 @@ mod tests {
         let mut occupied: Vec<_> = (0..=255).flat_map(|v| [v, v, v, 255]).collect();
         occupied.extend([42, 42, 42, 0]);
         assert!(
-            transparent_rgb(&Image {
+            transparent_rgb(&RowImage {
                 width: 257,
-                pixels: &occupied,
+                rows: &[&occupied],
                 ..image
             })
             .is_none()
@@ -756,17 +1133,44 @@ mod tests {
     }
 }
 
-pub fn encode(image: &Image<'_>, level: Level) -> Result<Vec<u8>, Box<dyn Error>> {
-    encode_with_model(image, level, row_model::compress)
+fn row_bytes(
+    width: u32,
+    height: u32,
+    color: ColorType,
+    depth: BitDepth,
+    layout: PixelLayout,
+) -> Result<usize, Box<dyn Error>> {
+    if width > i32::MAX as u32 || height > i32::MAX as u32 {
+        return Err("PNG dimensions exceed the format limit".into());
+    }
+    let bits = match (layout, color, depth) {
+        (PixelLayout::Packed, _, _) => color.samples() * depth as usize,
+        (PixelLayout::Rgbx, ColorType::Rgb, BitDepth::Eight)
+        | (PixelLayout::Lxxa, ColorType::GrayscaleAlpha, BitDepth::Eight) => 32,
+        _ => {
+            return Err("pixel layout is incompatible with the PNG color type or bit depth".into());
+        }
+    };
+    Ok(usize::try_from(
+        (u64::from(width) * bits as u64).div_ceil(8),
+    )?)
 }
 
-pub(crate) fn encode_with_model(
-    image: &Image<'_>,
+fn packed_rows(pixels: &[u8], height: usize) -> Vec<&[u8]> {
+    pixels.chunks_exact(pixels.len() / height).collect()
+}
+
+fn prepare(
+    image: &RowImage<'_>,
     level: Level,
-    model: impl FnOnce(&Image<'_>, &Image<'_>, usize, usize) -> Option<Vec<u8>>,
-) -> Result<Vec<u8>, Box<dyn Error>> {
-    if image.width > i32::MAX as u32 || image.height > i32::MAX as u32 {
-        return Err("PNG dimensions exceed the format limit".into());
+) -> Result<(OutputInfo, Option<Vec<u8>>), Box<dyn Error>> {
+    match (image.color, image.depth) {
+        (ColorType::Indexed, BitDepth::Sixteen)
+        | (
+            ColorType::Rgb | ColorType::Rgba | ColorType::GrayscaleAlpha,
+            BitDepth::One | BitDepth::Two | BitDepth::Four,
+        ) => return Err("invalid PNG color type and bit depth".into()),
+        _ => (),
     }
     let entries = image.palette.map_or(0, |p| p.len() / 3);
     if let Some(p) = image.palette {
@@ -795,19 +1199,57 @@ pub(crate) fn encode_with_model(
             return Err("invalid tRNS for the pixel format".into());
         }
     }
-    let bits = image.color.samples() * image.depth as usize;
-    let stride = usize::try_from((u64::from(image.width) * bits as u64).div_ceil(8))?;
+    let stride = row_bytes(
+        image.width,
+        image.height,
+        image.color,
+        image.depth,
+        PixelLayout::Packed,
+    )?;
     let height = image.height as usize;
-    if stride == 0 || height == 0 || stride.checked_mul(height) != Some(image.pixels.len()) {
+    let input_stride = row_bytes(
+        image.width,
+        image.height,
+        image.color,
+        image.depth,
+        image.layout,
+    )?;
+    if stride == 0
+        || height == 0
+        || stride
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(height))
+            .is_none_or(|len| len > isize::MAX as usize)
+        || image.rows.len() != height
+        || image.rows.iter().any(|row| row.len() != input_stride)
+    {
         return Err("pixel buffer does not match image dimensions".into());
     }
-    let source = image;
     let reduced = reduce(image);
+    // Fastest sends the reduced raster directly to the filter pass.
+    if matches!(level, Level::Fastest)
+        && let Some((color, depth, pixels)) = reduced
+    {
+        let info = OutputInfo {
+            width: image.width,
+            height: image.height,
+            color,
+            depth,
+            palette: None,
+            transparency: None,
+        };
+        return Ok((info, Some(pixels)));
+    }
+    let reduced_rows;
     let image = match &reduced {
-        Some((color, depth, pixels)) => Image {
+        Some((color, depth, pixels)) => RowImage {
             color: *color,
             depth: *depth,
-            pixels,
+            layout: PixelLayout::Packed,
+            rows: {
+                reduced_rows = packed_rows(pixels, height);
+                &reduced_rows
+            },
             palette: None,
             transparency: None,
             ..*image
@@ -834,11 +1276,11 @@ pub(crate) fn encode_with_model(
     {
         match &indexed {
             Some(p) if p.depth == BitDepth::Eight => {
-                palette::sort_by_luma(&p.pixels, &p.colors, &p.alpha)
+                palette::sort_by_luma(&[&p.pixels], &p.colors, &p.alpha)
             }
             None if image.color == ColorType::Indexed && image.depth == BitDepth::Eight => {
                 palette::sort_by_luma(
-                    image.pixels,
+                    image.rows,
                     image.palette.unwrap(),
                     image.transparency.unwrap_or_default(),
                 )
@@ -854,44 +1296,48 @@ pub(crate) fn encode_with_model(
     } else {
         None
     };
-    let image = match &indexed {
-        Some(p) => Image {
-            pixels: &p.pixels,
-            color: ColorType::Indexed,
-            depth: p.depth,
-            palette: Some(&p.colors),
-            transparency: if p.alpha.is_empty() {
-                None
-            } else {
-                Some(&p.alpha)
-            },
-            ..image
-        },
-        None => match &keyed {
-            Some((pixels, key)) => Image {
-                color: ColorType::Rgb,
-                pixels,
-                transparency: Some(key),
-                ..image
-            },
-            None => image,
-        },
+    let mut info = OutputInfo {
+        width: image.width,
+        height: image.height,
+        color: image.color,
+        depth: image.depth,
+        palette: image.palette.map(<[u8]>::to_vec),
+        transparency: image.transparency.map(<[u8]>::to_vec),
     };
-    let stride = image.pixels.len() / height;
+    let pixels = if let Some(p) = indexed {
+        info.color = ColorType::Indexed;
+        info.depth = p.depth;
+        info.palette = Some(p.colors);
+        info.transparency = (!p.alpha.is_empty()).then_some(p.alpha);
+        Some(p.pixels)
+    } else if let Some((pixels, key)) = keyed {
+        info.color = ColorType::Rgb;
+        info.transparency = Some(key.to_vec());
+        Some(pixels)
+    } else {
+        reduced.map(|(_, _, pixels)| pixels)
+    };
+    Ok((info, pixels))
+}
+
+fn compress(
+    image: &RowImage<'_>,
+    source: &RowImage<'_>,
+    level: Level,
+    model: impl FnOnce(&RowImage<'_>, &RowImage<'_>, usize, usize) -> Option<Vec<u8>>,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let height = image.height as usize;
+    let stride = row_bytes(
+        image.width,
+        image.height,
+        image.color,
+        image.depth,
+        PixelLayout::Packed,
+    )?;
     let bpp = (image.color.samples() * image.depth as usize).div_ceil(8);
-    let mut out = Vec::new();
-    let mut enc = png::Encoder::new(&mut out, image.width, image.height);
-    enc.set_color(image.color);
-    enc.set_depth(image.depth);
-    if let Some(p) = image.palette {
-        enc.set_palette(p);
-    }
-    if let Some(t) = image.transparency {
-        enc.set_trns(t);
-    }
-    let use_none = row_model::fixed_filter(&image);
+    let use_none = row_model::fixed_filter(image);
     let predicted = if matches!(level, Level::MaxEffort) {
-        model(&image, source, stride, bpp)
+        model(image, source, stride, bpp)
     } else {
         None
     };
@@ -900,16 +1346,16 @@ pub(crate) fn encode_with_model(
     } else {
         match level {
             Level::Fastest => {
-                let filter = if prefer_sub(image.pixels, stride, height, bpp) {
+                let filter = if prefer_sub(image.layout, image.rows, stride, height, bpp) {
                     1
                 } else {
                     2
                 };
-                let filtered = fixed_rows(image.pixels, stride, bpp, filter, None);
-                ultrafast::compress(&filtered)
+                compress_fastest(image, stride, bpp, filter)
             }
             Level::Fast => {
-                let filtered = filter_rows::<true>(image.pixels, stride, bpp, &vec![0; stride]);
+                let filtered =
+                    filter_rows::<true>(image.layout, image.rows, stride, bpp, &vec![0; stride]);
                 if filtered.len() <= 512 {
                     tiny::compress(&filtered, stride + 1, bpp)
                 } else {
@@ -920,20 +1366,26 @@ pub(crate) fn encode_with_model(
                 let fixed = if use_none {
                     Some(0)
                 } else {
-                    probe_fixed(&image, stride, bpp)
+                    probe_fixed(image, stride, bpp)
                 };
                 let mut filtered = match fixed {
-                    Some(filter) => fixed_rows(image.pixels, stride, bpp, filter, None),
-                    None => filter_rows::<false>(image.pixels, stride, bpp, &vec![0; stride]),
+                    Some(filter) => fixed_rows(image.layout, image.rows, stride, bpp, filter, None),
+                    None => filter_rows::<false>(
+                        image.layout,
+                        image.rows,
+                        stride,
+                        bpp,
+                        &vec![0; stride],
+                    ),
                 };
                 if !matches!(level, Level::Balanced) && fixed != Some(0) {
-                    refine_filters(&image, stride, bpp, &mut filtered, level);
+                    refine_filters(image, stride, bpp, &mut filtered, level);
                 }
                 if !matches!(level, Level::Balanced)
                     && image.color == ColorType::Rgba
                     && image.depth == BitDepth::Eight
                 {
-                    filter_transparent_rgb(image.pixels, stride, &mut filtered);
+                    filter_transparent_rgb(image.rows, stride, &mut filtered);
                 }
                 let effort = match level {
                     Level::Balanced => 5,
@@ -945,10 +1397,5 @@ pub(crate) fn encode_with_model(
             }
         }
     };
-    let mut writer = enc.write_header()?;
-    for chunk in compressed.chunks(i32::MAX as usize) {
-        writer.write_chunk(png::chunk::IDAT, chunk)?;
-    }
-    writer.finish()?;
-    Ok(out)
+    Ok(compressed)
 }

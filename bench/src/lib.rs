@@ -67,18 +67,22 @@ fn encode(encoder: &str, preset: &str, image: &mut Prepared) -> Result<(i64, Vec
                 _ => return Err("unknown LastPNG level".into()),
             };
             let start = Instant::now();
-            output = lastpng::encode(
-                &lastpng::Image {
-                    width: w,
-                    height: h,
+            let mut png = Vec::new();
+            lastpng::Encoder::from_buffer(
+                w,
+                h,
+                lastpng::PixelFormat {
                     color: frame.color_type,
                     depth: frame.bit_depth,
-                    pixels: raw,
+                    layout: lastpng::PixelLayout::Packed,
                     palette,
                     transparency: trns,
                 },
+                raw,
                 level,
-            )?;
+            )?
+            .write_png(&mut png)?;
+            output = png;
             elapsed = start.elapsed();
         }
         "rust-png" => {

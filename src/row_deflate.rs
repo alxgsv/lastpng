@@ -16,8 +16,8 @@ unsafe extern "C" {
     ) -> usize;
 }
 
-pub(super) fn adler32(data: &[u8]) -> u32 {
-    unsafe { lastpng_adler32(1, data.as_ptr(), data.len()) }
+pub(super) fn adler32(initial: u32, data: &[u8]) -> u32 {
+    unsafe { lastpng_adler32(initial, data.as_ptr(), data.len()) }
 }
 pub(super) struct FilterProbe {
     compressor: NonNull<c_void>,

@@ -71,6 +71,7 @@ version = "0.1.0"
 dependencies = [
  "adler2",
  "cc",
+ "crc32fast",
  "miniz_oxide 0.9.1",
  "png",
 ]

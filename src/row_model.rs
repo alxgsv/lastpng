@@ -1,4 +1,4 @@
-use crate::{ColorType, Image};
+use crate::{ColorType, RowImage};
 use std::{collections::HashSet, ffi::c_void, ptr::NonNull};
 
 // Input-major weights for 64 inputs × 24 ReLU units, followed by 24 biases
@@ -17,10 +17,14 @@ static WEIGHTS: [f32; 1584] = {
 
 // Sample the original color values, even if the encoder later replaces RGB
 // beneath zero alpha with a transparency key. Pairs never cross a row.
-fn pair_margins(source: &Image<'_>, channels: usize) -> [f32; 2] {
+fn pair_margins(source: &RowImage<'_>, channels: usize) -> [f32; 2] {
     let width = source.width as usize;
     let height = source.height as usize;
-    let input_channels = source.color.samples();
+    let input_channels = if source.layout == crate::PixelLayout::Rgbx {
+        4
+    } else {
+        source.color.samples()
+    };
     let patch_w = width.min(48);
     let patch_h = height.min(6).min((32000 / (1 + width * channels)).max(1));
     let pairs = (patch_w * channels - 1) * patch_h;
@@ -31,21 +35,18 @@ fn pair_margins(source: &Image<'_>, channels: usize) -> [f32; 2] {
         let mut seen = [[0u64; 1024]; 5];
         let mut distinct = [0i32; 5];
         for y in y0..y0 + patch_h {
+            let row = source.rows[y];
+            let above = y.checked_sub(1).map(|i| source.rows[i]);
             let mut prev = [0u8; 5];
             for x in x0..x0 + patch_w {
                 for ch in 0..channels {
-                    let i = (y * width + x) * input_channels + ch;
-                    let row = width * input_channels;
+                    let i = x * input_channels + ch;
                     let (p, a, b, c) = (
-                        source.pixels[i],
+                        row[i],
+                        if x > 0 { row[i - input_channels] } else { 0 },
+                        above.map_or(0, |r| r[i]),
                         if x > 0 {
-                            source.pixels[i - input_channels]
-                        } else {
-                            0
-                        },
-                        if y > 0 { source.pixels[i - row] } else { 0 },
-                        if x > 0 && y > 0 {
-                            source.pixels[i - row - input_channels]
+                            above.map_or(0, |r| r[i - input_channels])
                         } else {
                             0
                         },
@@ -118,7 +119,7 @@ impl Colors {
     }
 }
 
-fn color_features(image: &Image<'_>, stride: usize) -> Option<([f32; 18], Vec<[f32; 5]>)> {
+fn color_features(image: &RowImage<'_>) -> Option<([f32; 18], Vec<[f32; 5]>)> {
     let width = image.width as usize;
     let depth = image.depth as usize;
     let channels = image.color.samples();
@@ -142,9 +143,11 @@ fn color_features(image: &Image<'_>, stride: usize) -> Option<([f32; 18], Vec<[f
     let mut global = Colors::default();
     let mut rows = Vec::new();
     rows.try_reserve_exact(image.height as usize).ok()?;
-    let mut input = image.pixels.chunks_exact(stride).peekable();
+    let mut input = image.rows.iter().copied().peekable();
     let mut distinct = HashSet::new();
-    while let Some(raw) = input.next() {
+    let mut scratch = Vec::new();
+    while let Some(physical) = input.next() {
+        let raw = image.layout.pack(physical, &mut scratch);
         let mut row = Colors {
             distinct,
             ..Colors::default()
@@ -238,7 +241,7 @@ fn color_features(image: &Image<'_>, stride: usize) -> Option<([f32; 18], Vec<[f
             for (s, v) in global.products.iter_mut().zip(row.products) {
                 *s += v;
             }
-            if input.next_if_eq(&raw).is_none() {
+            if input.next_if_eq(&physical).is_none() {
                 break;
             }
         }
@@ -564,8 +567,8 @@ fn hidden_candidates(raw: &[u8], above: &[u8], planes: &mut [u8], recon: &mut [u
 }
 
 pub(super) fn compress(
-    image: &Image<'_>,
-    source: &Image<'_>,
+    image: &RowImage<'_>,
+    source: &RowImage<'_>,
     bytes: usize,
     bpp: usize,
 ) -> Option<Vec<u8>> {
@@ -577,25 +580,25 @@ pub(super) fn compress(
     })
 }
 
-pub(crate) fn fixed_filter(image: &Image<'_>) -> bool {
+pub(crate) fn fixed_filter(image: &RowImage<'_>) -> bool {
     image.color == ColorType::Indexed
         && matches!(image.depth, crate::BitDepth::Two | crate::BitDepth::Four)
 }
 
 pub(crate) fn compress_with<S: Scorer>(
-    image: &Image<'_>,
-    source: &Image<'_>,
+    image: &RowImage<'_>,
+    source: &RowImage<'_>,
     bytes: usize,
     bpp: usize,
     scorer: impl FnOnce(&[f32; 18], [f32; 2]) -> S,
 ) -> Option<Vec<u8>> {
     let height = image.height as usize;
-    let size = image.pixels.len().checked_add(height)?;
+    let size = (bytes + 1).checked_mul(height)?;
     if size > i32::MAX as usize {
         return None;
     }
     let dict = Dictionary(NonNull::new(unsafe { lastpng_model_dict_new(bytes) })?);
-    let (header, colors) = color_features(image, bytes)?;
+    let (header, colors) = color_features(image)?;
     let pairs = if image.depth == crate::BitDepth::Eight
         && matches!(image.color, ColorType::Rgb | ColorType::Rgba)
     {
@@ -614,38 +617,38 @@ pub(crate) fn compress_with<S: Scorer>(
     let stride = bytes + 1;
     let mut planes = vec![0; 5 * stride];
     let mut previous = vec![0; bytes];
-    let mut above = previous.as_slice();
     let mut counts = Counts::new(bytes);
     let mut previous_repeated = false;
-    for raw in image.pixels.chunks_exact(bytes) {
-        let repeated = raw == above;
-        let features = if repeated && previous_repeated {
-            model.rows.last()?.clone()
-        } else {
-            for (f, plane) in planes.chunks_exact_mut(stride).enumerate() {
-                plane[0] = f as u8;
-                crate::filter_span(raw, above, bpp, f as u8, 0, &mut plane[1..]);
+    image
+        .layout
+        .visit_rows(image.rows, &previous, |_, raw, above| {
+            let repeated = raw == above;
+            let features = if repeated && previous_repeated {
+                model.rows.last().unwrap().clone()
+            } else {
+                for (f, plane) in planes.chunks_exact_mut(stride).enumerate() {
+                    plane[0] = f as u8;
+                    crate::filter_span(raw, above, bpp, f as u8, 0, &mut plane[1..]);
+                }
+                counts.describe(&planes, stride)
+            };
+            previous_repeated = repeated;
+            for (j, &vote) in features.vote.iter().enumerate() {
+                model.votes[vote][j] += 1;
             }
-            counts.describe(&planes, stride)
-        };
-        previous_repeated = repeated;
-        for (j, &vote) in features.vote.iter().enumerate() {
-            model.votes[vote][j] += 1;
-        }
-        model.rows.push(features);
-        above = raw;
-    }
+            model.rows.push(features);
+        });
     let rgba8 = image.depth == crate::BitDepth::Eight && image.color == ColorType::Rgba;
     let mut recon = Vec::new();
     let mut previous_hidden = false;
     let mut filtered = Vec::new();
     filtered.try_reserve_exact(size).ok()?;
-    for (y, raw) in image.pixels.chunks_exact(bytes).enumerate() {
+    image.layout.visit_rows(image.rows, &[], |y, raw, above| {
         let hidden = rgba8 && raw.chunks_exact(4).any(|p| p[3] == 0);
         let above = if previous_hidden || y == 0 {
             &previous
         } else {
-            &image.pixels[(y - 1) * bytes..y * bytes]
+            above
         };
         let sparse = !hidden && !previous_hidden && bytes >= 512;
         if hidden {
@@ -712,7 +715,7 @@ pub(crate) fn compress_with<S: Scorer>(
             previous.copy_from_slice(&recon[f * bytes..(f + 1) * bytes]);
         }
         previous_hidden = hidden;
-    }
+    });
     drop(dict);
     crate::row_deflate::compress(&filtered, stride, 11).ok()
 }
@@ -734,10 +737,11 @@ mod tests {
                 ]);
             }
         }
-        let source = Image {
+        let source = RowImage {
             width: 59,
             height: 11,
-            pixels: &pixels,
+            layout: crate::PixelLayout::Packed,
+            rows: &pixels.chunks_exact(4 * 59).collect::<Vec<_>>(),
             color: ColorType::Rgba,
             depth: crate::BitDepth::Eight,
             palette: None,
@@ -749,16 +753,17 @@ mod tests {
 
     #[test]
     fn palette_features_count_visible_rgb_across_duplicate_entries() {
-        let image = Image {
+        let image = RowImage {
             width: 3,
             height: 2,
             color: ColorType::Indexed,
             depth: crate::BitDepth::Eight,
-            pixels: &[0, 1, 2, 1, 3, 2],
+            layout: crate::PixelLayout::Packed,
+            rows: &[&[0, 1, 2], &[1, 3, 2]],
             palette: Some(&[10, 20, 30, 10, 20, 30, 1, 2, 3, 4, 5, 6]),
             transparency: Some(&[255, 127, 0]),
         };
-        let (header, rows) = color_features(&image, 3).unwrap();
+        let (header, rows) = color_features(&image).unwrap();
         assert_eq!(rows[0][1], 1.0 / 24.0);
         assert_eq!(rows[1][1], 3f64.log2() as f32 / 24.0);
         assert_eq!(header[14], rows[1][1]);

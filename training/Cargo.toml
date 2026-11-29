@@ -11,6 +11,7 @@ path = "encode.rs"
 test = false
 
 [dependencies]
+crc32fast = "1"
 adler2 = "=2.0.1"
 png = "=0.18.1"
 

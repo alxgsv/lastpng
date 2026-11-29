@@ -1,4 +1,4 @@
-use crate::Image;
+use crate::RowImage;
 use crate::encoder::{
     filter_span, row_deflate,
     row_model::{Counts, Network, Scorer},
@@ -40,7 +40,7 @@ impl Scorer for Capture<'_> {
 }
 
 /// Price five filter sequences independently on each 32-row band.
-pub fn label_bands(image: &Image<'_>, bytes: usize, bpp: usize) -> std::io::Result<()> {
+pub fn label_bands(image: &RowImage<'_>, bytes: usize, bpp: usize) -> std::io::Result<()> {
     let mut filters = BufWriter::new(File::create("filters.bin")?);
     let mut costs = BufWriter::new(File::create("costs.bin")?);
     let stride = bytes + 1;
@@ -49,7 +49,7 @@ pub fn label_bands(image: &Image<'_>, bytes: usize, bpp: usize) -> std::io::Resu
     let mut counts = Counts::new(bytes);
     let mut planes = vec![0; 5 * stride];
     let mut bands: [Vec<u8>; 5] = Default::default();
-    for (y, raw) in image.pixels.chunks_exact(bytes).enumerate() {
+    for (y, raw) in image.rows.iter().copied().enumerate() {
         for (f, plane) in planes.chunks_exact_mut(stride).enumerate() {
             plane[0] = f as u8;
             filter_span(raw, above, bpp, f as u8, 0, &mut plane[1..]);

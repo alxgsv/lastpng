@@ -83,12 +83,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut reader = decoder.read_info()?;
     let mut pixels = vec![0; reader.output_buffer_size().ok_or("invalid dimensions")?];
     let frame = reader.next_frame(&mut pixels)?;
-    let image = Image {
-        width: frame.width,
-        height: frame.height,
+    let format = PixelFormat {
         color: frame.color_type,
         depth: frame.bit_depth,
-        pixels: &pixels[..frame.buffer_size()],
+        layout: PixelLayout::Packed,
         palette: chunk(&input, b"PLTE"),
         transparency: chunk(&input, b"tRNS"),
     };
@@ -97,7 +95,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else {
         None
     };
-    let png = encode_with_model(&image, Level::MaxEffort, |image, source, bytes, bpp| {
+    let mut png = Vec::new();
+    Encoder::from_buffer(
+        frame.width,
+        frame.height,
+        format,
+        &pixels[..frame.buffer_size()],
+        Level::MaxEffort,
+    )?
+    .write_png_with_model(&mut png, |image, source, bytes, bpp| {
         if let Some(output) = features.as_mut() {
             // Four-bit indexed rows were eligible when collecting the teacher's samples.
             if image.color == ColorType::Indexed && image.depth == BitDepth::Two {

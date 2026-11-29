@@ -116,54 +116,85 @@ impl Bits<'_> {
     }
 }
 
-pub(super) fn compress(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity((data.len() / 2).max(64));
-    out.extend_from_slice(&HEADER[..53]);
-    let mut pending = HEADER[53] as u64;
-    let mut count = 5;
-    for chunk in data.chunks(32768) {
-        let start = out.len();
-        // Twelve bits per literal, plus enough space for the last wide store.
-        out.reserve((chunk.len() * 3).div_ceil(2) + 16);
-        let mut bits = Bits {
-            dst: out.spare_capacity_mut(),
-            used: 0,
-            pending,
-            count,
-        };
-        let mut input = chunk;
-        while input.len() >= 4 {
-            let word = u32::from_le_bytes(input[..4].try_into().unwrap());
-            if word == 0 {
-                let mut n = 4;
-                while n + 8 <= input.len() && input[n..n + 8] == [0; 8] {
-                    n += 8;
-                }
-                while n < input.len() && input[n] == 0 {
-                    n += 1;
-                }
-                bits.zeros(n);
-                input = &input[n..];
-            } else {
-                bits.literals(word);
-                input = &input[4..];
-            }
+pub(super) const BLOCK_BYTES: usize = 32768;
+
+pub(super) struct Compressor {
+    out: Vec<u8>,
+    pending: u64,
+    count: u32,
+    adler: u32,
+}
+
+impl Compressor {
+    pub(super) fn new(len: usize) -> Self {
+        let mut out = Vec::with_capacity((len / 2).max(64));
+        out.extend_from_slice(&HEADER[..53]);
+        Self {
+            out,
+            pending: HEADER[53] as u64,
+            count: 5,
+            adler: 1,
         }
-        for &b in input {
-            bits.symbol(b as usize);
-        }
-        pending = bits.pending;
-        count = bits.count;
-        let used = bits.used;
-        // Each put initializes eight bytes at the cursor and advances by at most
-        // six. Thus the entire committed prefix is initialized, with no gaps.
-        unsafe { out.set_len(start + used) };
     }
-    let end = pending | ((CODES[256] as u64) << count);
-    let bytes = (count + HUFFMAN_LENGTHS[256] as u32).div_ceil(8) as usize;
-    out.extend_from_slice(&end.to_le_bytes()[..bytes]);
-    out.extend_from_slice(&crate::row_deflate::adler32(data).to_be_bytes());
-    out
+
+    // All calls except the last end on a BLOCK_BYTES boundary so zero runs
+    // and literal groups are identical to compressing the whole image.
+    pub(super) fn write(&mut self, data: &[u8]) {
+        self.adler = crate::row_deflate::adler32(self.adler, data);
+        let out = &mut self.out;
+        for chunk in data.chunks(BLOCK_BYTES) {
+            let start = out.len();
+            // Twelve bits per literal, plus enough space for the last wide store.
+            out.reserve((chunk.len() * 3).div_ceil(2) + 16);
+            let mut bits = Bits {
+                dst: out.spare_capacity_mut(),
+                used: 0,
+                pending: self.pending,
+                count: self.count,
+            };
+            let mut input = chunk;
+            while input.len() >= 4 {
+                let word = u32::from_le_bytes(input[..4].try_into().unwrap());
+                if word == 0 {
+                    let mut n = 4;
+                    while n + 8 <= input.len() && input[n..n + 8] == [0; 8] {
+                        n += 8;
+                    }
+                    while n < input.len() && input[n] == 0 {
+                        n += 1;
+                    }
+                    bits.zeros(n);
+                    input = &input[n..];
+                } else {
+                    bits.literals(word);
+                    input = &input[4..];
+                }
+            }
+            for &b in input {
+                bits.symbol(b as usize);
+            }
+            self.pending = bits.pending;
+            self.count = bits.count;
+            let used = bits.used;
+            // Each put initializes eight bytes at the cursor and advances by at most
+            // six. Thus the entire committed prefix is initialized, with no gaps.
+            unsafe { out.set_len(start + used) };
+        }
+    }
+
+    pub(super) fn finish(mut self) -> Vec<u8> {
+        let end = self.pending | ((CODES[256] as u64) << self.count);
+        let bytes = (self.count + HUFFMAN_LENGTHS[256] as u32).div_ceil(8) as usize;
+        self.out.extend_from_slice(&end.to_le_bytes()[..bytes]);
+        self.out.extend_from_slice(&self.adler.to_be_bytes());
+        self.out
+    }
+}
+
+pub(super) fn compress(data: &[u8]) -> Vec<u8> {
+    let mut compressor = Compressor::new(data.len());
+    compressor.write(data);
+    compressor.finish()
 }
 
 #[cfg(test)]
