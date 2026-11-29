@@ -1,3 +1,3 @@
 [submodule "corpus"]
 	path = corpus
-	url = git@github.com:homm/lastpng-corpus.git
+	url = https://github.com/homm/lastpng-corpus.git

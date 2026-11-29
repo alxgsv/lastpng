@@ -48,6 +48,24 @@ pub struct Encoder<'a> {
     level: Level,
 }
 
+/// Options applied before the encoder selects its output representation.
+#[derive(Clone, Copy)]
+pub struct EncoderOptions {
+    pub level: Level,
+    /// Keep grayscale inputs grayscale and RGB-family inputs RGB or indexed.
+    /// Use this when embedding an ICC profile for the input color space.
+    pub preserve_color_space: bool,
+}
+
+impl From<Level> for EncoderOptions {
+    fn from(level: Level) -> Self {
+        Self {
+            level,
+            preserve_color_space: false,
+        }
+    }
+}
+
 impl<'a> Encoder<'a> {
     /// Prepare a contiguous buffer of top-to-bottom scanlines. Compression starts on write.
     pub fn from_buffer(
@@ -55,20 +73,18 @@ impl<'a> Encoder<'a> {
         height: u32,
         format: PixelFormat<'a>,
         pixels: &'a [u8],
-        level: Level,
+        options: impl Into<EncoderOptions>,
     ) -> Result<Self, Box<dyn Error>> {
         let stride = row_bytes(width, height, format.color, format.depth, format.layout)?;
         if stride == 0 || height == 0 || stride.checked_mul(height as usize) != Some(pixels.len()) {
             return Err("pixel buffer does not match image dimensions".into());
         }
-        Self::prepare(
-            Input {
-                width,
-                height,
-                format,
-                rows: Cow::Owned(pixels.chunks_exact(stride).collect()),
-            },
-            level,
+        Self::from_owned_rows(
+            width,
+            height,
+            format,
+            pixels.chunks_exact(stride).collect(),
+            options.into(),
         )
     }
 
@@ -78,7 +94,7 @@ impl<'a> Encoder<'a> {
         height: u32,
         format: PixelFormat<'a>,
         rows: &'a [&'a [u8]],
-        level: Level,
+        options: impl Into<EncoderOptions>,
     ) -> Result<Self, Box<dyn Error>> {
         Self::prepare(
             Input {
@@ -87,17 +103,35 @@ impl<'a> Encoder<'a> {
                 format,
                 rows: Cow::Borrowed(rows),
             },
-            level,
+            options.into(),
         )
     }
 
-    fn prepare(source: Input<'a>, level: Level) -> Result<Self, Box<dyn Error>> {
-        let (info, pixels) = prepare(&source.view(), level)?;
+    pub(super) fn from_owned_rows(
+        width: u32,
+        height: u32,
+        format: PixelFormat<'a>,
+        rows: Vec<&'a [u8]>,
+        options: EncoderOptions,
+    ) -> Result<Self, Box<dyn Error>> {
+        Self::prepare(
+            Input {
+                width,
+                height,
+                format,
+                rows: Cow::Owned(rows),
+            },
+            options,
+        )
+    }
+
+    fn prepare(source: Input<'a>, options: EncoderOptions) -> Result<Self, Box<dyn Error>> {
+        let (info, pixels) = prepare(&source.view(), options)?;
         Ok(Self {
             source,
             pixels,
             info,
-            level,
+            level: options.level,
         })
     }
 
@@ -134,17 +168,27 @@ impl<'a> Encoder<'a> {
         Ok(())
     }
 
-    /// Write consecutive PNG IDAT chunks, each with its length, type, data and CRC.
-    pub fn write_idat_chunks(self, mut out: impl Write) -> Result<(), Box<dyn Error>> {
-        let compressed = self.compress(row_model::compress)?;
-        for data in compressed.chunks(i32::MAX as usize) {
+    /// Write optional PLTE and tRNS followed by consecutive IDAT chunks, with framing and CRCs.
+    /// The caller writes the signature, IHDR, ancillary metadata and IEND.
+    pub fn write_image_chunks(self, mut out: impl Write) -> Result<(), Box<dyn Error>> {
+        let mut write_chunk = |kind: &[u8; 4], data: &[u8]| -> std::io::Result<()> {
             let mut crc = crc32fast::Hasher::new();
-            crc.update(b"IDAT");
+            crc.update(kind);
             crc.update(data);
             out.write_all(&(data.len() as u32).to_be_bytes())?;
-            out.write_all(b"IDAT")?;
+            out.write_all(kind)?;
             out.write_all(data)?;
-            out.write_all(&crc.finalize().to_be_bytes())?;
+            out.write_all(&crc.finalize().to_be_bytes())
+        };
+        if let Some(palette) = &self.info.palette {
+            write_chunk(b"PLTE", palette)?;
+        }
+        if let Some(transparency) = &self.info.transparency {
+            write_chunk(b"tRNS", transparency)?;
+        }
+        let compressed = self.compress(row_model::compress)?;
+        for data in compressed.chunks(i32::MAX as usize) {
+            write_chunk(b"IDAT", data)?;
         }
         Ok(())
     }

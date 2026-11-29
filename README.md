@@ -9,7 +9,7 @@ LastPNG is a Rust PNG encoder with six compression levels (1–6). Its benchmark
 | 3 | `Balanced` | Start here for a balance of encoding time and size. |
 | 4 | `High` | Prioritize size with a bounded budget for filter trials. |
 | 5 | `Higher` | Try alternate filters on up to 64 KiB of scanlines and compress at effort 10. |
-| 6 | `MaxEffort` | Choose row filters with the embedded model and compress the complete sequence at effort 11. |
+| 6 | `MaxEffort` | **Experimental and still at an early stage of development.** Choose row filters with the embedded model and compress the complete sequence at effort 11. |
 
 ## Full-corpus comparison
 
@@ -59,3 +59,45 @@ For each LastPNG level, the table selects the closest reference by total encodin
 [Benchmark commands and timing boundaries](bench/README.md) · [Measurement database](bench/full-arm64.sqlite)
 
 The level 6 model ships with the library. See the [training guide](training/README.md) to rebuild or validate its weights.
+
+## Pillow plugin
+
+Install from the checkout with `python -m pip install ./python` (a Rust toolchain is
+required for source builds). The platform wheel bundles LastPNG and uses
+out-of-line CFFI ABI bindings. Import the plugin to register its save format.
+
+```python
+from PIL import Image
+import lastpng_pillow
+
+with Image.open("input.png") as image:
+    image.save("output.png", format="LASTPNG", level=3)
+```
+
+The single-image writer accepts `1`, `L`, `I;16`, `P`, `RGB`, `LA` and `RGBA`. It reads Pillow's rows
+directly. Keep the image unchanged until save returns. The default level is 3
+(supported range 1–6). The plugin supports CPython and checks the exact Pillow
+release before accessing its raster: 11.0.0, 11.1.0, 11.2.1, 11.3.0, 12.0.0,
+12.1.0, 12.1.1, 12.2.0, 12.3.0 and 13.0.0.
+
+Use `pnginfo` for text and ancillary chunks, and the usual `icc_profile`,
+`transparency`, `dpi` and `exif` save options. An ICC profile preserves the
+input color family. The plugin rejects IHDR, PLTE, tRNS, IDAT, IEND, bKGD,
+hIST and sBIT in `pnginfo`, since LastPNG selects the output representation.
+
+## C API
+
+Run `cargo build --release` and link against `lastpng` in `target/release`.
+The [C header](include/lastpng.h) defines the shared and static library interface.
+Zero-initialize `lastpng_config`, then set the dimensions, PNG color type, bit
+depth and compression level (1–6). For Pillow RGB or LA, select
+`LASTPNG_RGBX` or `LASTPNG_LXXA` and pass the row addresses to
+`lastpng_encoder_from_rows`. Keep the image and its palette and transparency
+bytes alive and immutable through the write.
+
+Use `lastpng_encoder_write_png` for a complete file. A container writer can
+query `lastpng_encoder_output_info` for IHDR, write its metadata, and call
+`lastpng_encoder_write_image_chunks` for PLTE, tRNS and IDAT before finishing
+the file. The callback receives successive byte spans and returns zero after
+writing each span in full. Both write functions consume the encoder on success
+or failure. Use `lastpng_encoder_free` when abandoning a prepared encoder.

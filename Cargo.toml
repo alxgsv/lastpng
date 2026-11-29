@@ -6,12 +6,20 @@ publish = false
 include = [
     "/src/",
     "/native/",
+    "/include/",
     "/vendor/",
     "/models/",
     "/build.rs",
     "/README.md",
     "!.DS_Store",
 ]
+
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+# Preserve the Mach-O string table for Apple's linker and dynamic loader.
+[profile.release.package.lastpng]
+strip = "none"
 
 [dependencies]
 crc32fast = "1"

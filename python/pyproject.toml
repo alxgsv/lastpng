@@ -1,0 +1,28 @@
+[build-system]
+requires = ["hatchling>=1.26", "cffi>=1.17"]
+build-backend = "hatchling.build"
+
+[project]
+name = "lastpng-pillow"
+version = "0.1.0"
+description = "Save PNG files from Pillow with LastPNG"
+requires-python = ">=3.10"
+dependencies = ["Pillow>=11,<=13.0.0", "cffi>=1.17"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lastpng_pillow"]
+
+[tool.hatch.build.targets.wheel.hooks.custom]
+
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/tests", "/pyproject.toml", "/hatch_build.py"]
+
+[tool.hatch.build.targets.sdist.force-include]
+"../Cargo.toml" = "rust/Cargo.toml"
+"../Cargo.lock" = "rust/Cargo.lock"
+"../build.rs" = "rust/build.rs"
+"../include" = "rust/include"
+"../src" = "rust/src"
+"../native" = "rust/native"
+"../models" = "rust/models"
+"../vendor" = "rust/vendor"

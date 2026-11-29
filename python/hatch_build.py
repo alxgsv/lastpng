@@ -1,0 +1,61 @@
+import json
+import platform
+import subprocess
+import sys
+import sysconfig
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from cffi import FFI
+from hatchling.builders.hooks.plugin.interface import BuildHookInterface
+
+
+class LastPngBuild(BuildHookInterface):
+    def initialize(self, version, build_data):
+        root = Path(self.root)
+        # The sdist carries the Rust crate inside the package.
+        rust = root / "rust" if (root / "rust/Cargo.toml").is_file() else root.parent
+        header = (rust / "include/lastpng.h").read_text()
+        ffi = FFI()
+        ffi.cdef(header[header.index("typedef struct"):header.rindex("#ifdef __cplusplus")])
+        ffi.cdef("""
+            typedef struct {
+                char mode[7];
+                int type, depth, bands, xsize, ysize;
+                void *palette, *image8, *image32;
+                const uint8_t *const *image;
+            } Imaging11;
+
+            typedef struct {
+                int mode;
+                int type, depth, bands, xsize, ysize;
+                void *palette, *image8, *image32;
+                const uint8_t *const *image;
+            } Imaging12;
+        """)
+        self.generated = TemporaryDirectory()
+        bindings = Path(self.generated.name) / "_abi.py"
+        ffi.set_source("lastpng_pillow._abi", None)
+        ffi.emit_python_code(str(bindings))
+
+        artifacts = subprocess.check_output(
+            ["cargo", "build", "--lib", "--release", "--locked", "--message-format=json-render-diagnostics"],
+            cwd=rust, text=True,
+        )
+        library = next(
+            Path(path) for item in map(json.loads, artifacts.splitlines())
+            if item["reason"] == "compiler-artifact" and item["target"]["name"] == "lastpng"
+            for path in item["filenames"] if Path(path).suffix in {".dylib", ".so", ".dll"}
+        )
+        plat = sysconfig.get_platform().replace("-", "_").replace(".", "_")
+        if sys.platform == "darwin":
+            target = subprocess.check_output(["rustc", "--print", "deployment-target"], cwd=rust, text=True)
+            major, minor, *_ = target.strip().split("=")[1].split(".") + ["0"]
+            plat = f"macosx_{major}_{minor}_{platform.machine()}"
+        build_data["pure_python"] = False
+        build_data["tag"] = f"py3-none-{plat}"
+        build_data["force_include"][str(bindings)] = "lastpng_pillow/_abi.py"
+        build_data["force_include"][str(library)] = f"lastpng_pillow/{library.name}"
+
+    def finalize(self, version, build_data, artifact_path):
+        self.generated.cleanup()

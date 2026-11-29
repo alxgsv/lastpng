@@ -14,6 +14,7 @@ pub use png::{BitDepth, ColorType};
 use std::error::Error;
 pub mod deflate;
 mod encode;
+mod ffi;
 pub use encode::*;
 mod palette;
 pub(crate) mod row_deflate;
@@ -53,12 +54,41 @@ pub enum PixelLayout {
     Rgbx,
     /// Pillow LA: four bytes per pixel, with luminance in byte 0 and alpha in byte 3.
     Lxxa,
+    /// One byte per grayscale pixel, zero for black and nonzero for white.
+    Bilevel8,
+    /// Unsigned 16-bit grayscale samples in little-endian order.
+    Gray16Le,
+}
+
+fn pack_bilevel_byte(pixels: &[u8]) -> u8 {
+    let mut byte = 0;
+    for (i, &pixel) in pixels.iter().enumerate() {
+        byte |= u8::from(pixel != 0) << (7 - i);
+    }
+    byte
 }
 
 impl PixelLayout {
     fn pack<'a>(self, raw: &'a [u8], buffer: &'a mut Vec<u8>) -> &'a [u8] {
         match self {
             Self::Packed => return raw,
+            Self::Bilevel8 => {
+                buffer.resize(raw.len().div_ceil(8), 0);
+                for (dst, pixels) in buffer.iter_mut().zip(raw.chunks(8)) {
+                    *dst = pack_bilevel_byte(pixels);
+                }
+            }
+            Self::Gray16Le => {
+                buffer.resize(raw.len(), 0);
+                for (dst, &[lo, hi]) in buffer
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(raw.as_chunks::<2>().0)
+                {
+                    *dst = [hi, lo];
+                }
+            }
             Self::Rgbx => {
                 buffer.resize(raw.len() / 4 * 3, 0);
                 for (dst, &[r, g, b, _]) in buffer
@@ -152,14 +182,17 @@ fn prefer_sub(
         let row = data[y];
         let start = bpp.min(stride) + (stride.saturating_sub(bpp + 32)) * i / rows;
         for x in start..(start + 32).min(stride) {
-            let offset = |i: usize| match layout {
-                PixelLayout::Packed => i,
-                PixelLayout::Rgbx => i / 3 * 4 + i % 3,
-                PixelLayout::Lxxa => i / 2 * 4 + (i % 2) * 3,
+            let byte = |r: &[u8], i: usize| match layout {
+                PixelLayout::Packed => r[i],
+                PixelLayout::Rgbx => r[i / 3 * 4 + i % 3],
+                PixelLayout::Lxxa => r[i / 2 * 4 + (i % 2) * 3],
+                PixelLayout::Gray16Le => r[i ^ 1],
+                PixelLayout::Bilevel8 => pack_bilevel_byte(&r[i * 8..r.len().min(i * 8 + 8)]),
             };
-            horizontal += usize::from(row[offset(x)] == row[offset(x - bpp)]);
-            let above = if y == 0 { 0 } else { data[y - 1][offset(x)] };
-            vertical += usize::from(row[offset(x)] == above);
+            let current = byte(row, x);
+            horizontal += usize::from(current == byte(row, x - bpp));
+            let above = if y == 0 { 0 } else { byte(data[y - 1], x) };
+            vertical += usize::from(current == above);
         }
     }
     horizontal > vertical
@@ -607,7 +640,10 @@ fn filter_rows<const SAMPLED: bool>(
     out
 }
 
-fn reduce(image: &RowImage<'_>) -> Option<(ColorType, BitDepth, Vec<u8>)> {
+fn reduce(
+    image: &RowImage<'_>,
+    preserve_color_space: bool,
+) -> Option<(ColorType, BitDepth, Vec<u8>)> {
     if image.depth != BitDepth::Eight || image.transparency.is_some() {
         return None;
     }
@@ -644,7 +680,7 @@ fn reduce(image: &RowImage<'_>) -> Option<(ColorType, BitDepth, Vec<u8>)> {
             if channels == 4 && !pixels.clone().all(|p| p[3] == 255) {
                 return None;
             }
-            if pixels.clone().all(|p| p[0] == p[1] && p[1] == p[2]) {
+            if !preserve_color_space && pixels.clone().all(|p| p[0] == p[1] && p[1] == p[2]) {
                 let mut gray = Vec::with_capacity(image.width as usize * image.height as usize);
                 for row in data {
                     gray.extend(row.chunks_exact(step).map(|p| p[0]));
@@ -730,7 +766,7 @@ mod tests {
     }
 
     #[test]
-    fn prepared_format_and_idat_chunks_match_the_full_png() {
+    fn prepared_format_and_image_chunks_match_the_full_png() {
         let pixels = [[10, 20, 30, 0], [60, 70, 80, 255]].repeat(128);
         let format = PixelFormat::new(ColorType::Rgba, BitDepth::Eight, PixelLayout::Packed);
         let prepare = || Encoder::from_buffer(32, 8, format, pixels.as_flattened(), Level::Fast);
@@ -745,27 +781,57 @@ mod tests {
         assert_eq!(info.transparency.as_deref(), Some(&[0][..]));
         let mut png = Vec::new();
         encoder.write_png(&mut png).unwrap();
-        let mut idat = Vec::new();
-        prepare().unwrap().write_idat_chunks(&mut idat).unwrap();
-        let mut expected_idat = Vec::new();
-        let mut chunks = &png[8..];
-        while !chunks.is_empty() {
-            let len = u32::from_be_bytes(chunks[..4].try_into().unwrap()) as usize;
-            if &chunks[4..8] == b"IDAT" {
-                expected_idat.extend_from_slice(&chunks[..len + 12]);
-            }
-            chunks = &chunks[len + 12..];
-        }
-        assert!(idat.len() > 12);
-        assert_eq!(idat, expected_idat);
+        let mut chunks = Vec::new();
+        prepare().unwrap().write_image_chunks(&mut chunks).unwrap();
+        // Skip the signature, IHDR and trailing IEND.
+        assert_eq!(chunks, &png[8 + 25..png.len() - 12]);
         let mut short = [0; 2];
         assert!(prepare().unwrap().write_png(&mut short[..]).is_err());
         assert!(
             prepare()
                 .unwrap()
-                .write_idat_chunks(&mut short[..])
+                .write_image_chunks(&mut short[..])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn preserve_color_space_keeps_icc_family_at_every_level() {
+        let gray = [63, 127].repeat(128);
+        let rgba: Vec<_> = gray.iter().flat_map(|&v| [v, v, v, 255]).collect();
+        let bw = [0, 255].repeat(128);
+        for level in [
+            Level::Fastest,
+            Level::Fast,
+            Level::Balanced,
+            Level::High,
+            Level::Higher,
+            Level::MaxEffort,
+        ] {
+            let options = EncoderOptions {
+                level,
+                preserve_color_space: true,
+            };
+            let format = PixelFormat::new(ColorType::Rgba, BitDepth::Eight, PixelLayout::Packed);
+            let rgb = Encoder::from_buffer(256, 1, format, &rgba, options).unwrap();
+            let expected = if matches!(level, Level::Fastest) {
+                ColorType::Rgb
+            } else {
+                ColorType::Indexed
+            };
+            assert_eq!(rgb.output_info().color, expected);
+
+            let format =
+                PixelFormat::new(ColorType::Grayscale, BitDepth::Eight, PixelLayout::Packed);
+            for (pixels, depth) in [(&gray, BitDepth::Eight), (&bw, BitDepth::One)] {
+                let rows = [pixels.as_slice()];
+                let enc = Encoder::from_rows(256, 1, format, &rows, options).unwrap();
+                assert_eq!(
+                    (enc.output_info().color, enc.output_info().depth),
+                    (ColorType::Grayscale, depth)
+                );
+            }
+        }
     }
 
     #[test]
@@ -861,6 +927,84 @@ mod tests {
                     .unwrap(),
                     expected
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn pillow_gray_rows_match_packed_at_every_level() {
+        for width in [7usize, 8, 9, 173] {
+            for (layout, depth) in [
+                (PixelLayout::Bilevel8, BitDepth::One),
+                (PixelLayout::Gray16Le, BitDepth::Sixteen),
+            ] {
+                let height = 23;
+                let mut physical = Vec::new();
+                let mut packed = Vec::new();
+                for y in 0..height {
+                    let start = packed.len();
+                    if depth == BitDepth::One {
+                        packed.resize(start + width.div_ceil(8), 0);
+                    }
+                    for x in 0..width {
+                        let value = ((x + 37 * y) * 173) as u16;
+                        if depth == BitDepth::One {
+                            let white = value % 3 == 0;
+                            physical.push(if white { 1 + (x % 255) as u8 } else { 0 });
+                            if white {
+                                packed[start + x / 8] |= 0x80 >> (x % 8);
+                            }
+                        } else {
+                            physical.extend_from_slice(&value.to_le_bytes());
+                            packed.extend_from_slice(&value.to_be_bytes());
+                        }
+                    }
+                }
+                let format = PixelFormat::new(ColorType::Grayscale, depth, layout);
+                let reference = PixelFormat {
+                    layout: PixelLayout::Packed,
+                    ..format
+                };
+                let rows = packed_rows(&physical, height);
+                for level in [
+                    Level::Fastest,
+                    Level::Fast,
+                    Level::Balanced,
+                    Level::High,
+                    Level::Higher,
+                    Level::MaxEffort,
+                ] {
+                    let expected = png_bytes(Encoder::from_buffer(
+                        width as u32,
+                        height as u32,
+                        reference,
+                        &packed,
+                        level,
+                    ))
+                    .unwrap();
+                    assert_eq!(
+                        png_bytes(Encoder::from_buffer(
+                            width as u32,
+                            height as u32,
+                            format,
+                            &physical,
+                            level
+                        ))
+                        .unwrap(),
+                        expected
+                    );
+                    assert_eq!(
+                        png_bytes(Encoder::from_rows(
+                            width as u32,
+                            height as u32,
+                            format,
+                            &rows,
+                            level
+                        ))
+                        .unwrap(),
+                        expected
+                    );
+                }
             }
         }
     }
@@ -1145,6 +1289,8 @@ fn row_bytes(
     }
     let bits = match (layout, color, depth) {
         (PixelLayout::Packed, _, _) => color.samples() * depth as usize,
+        (PixelLayout::Bilevel8, ColorType::Grayscale, BitDepth::One) => 8,
+        (PixelLayout::Gray16Le, ColorType::Grayscale, BitDepth::Sixteen) => 16,
         (PixelLayout::Rgbx, ColorType::Rgb, BitDepth::Eight)
         | (PixelLayout::Lxxa, ColorType::GrayscaleAlpha, BitDepth::Eight) => 32,
         _ => {
@@ -1162,8 +1308,9 @@ fn packed_rows(pixels: &[u8], height: usize) -> Vec<&[u8]> {
 
 fn prepare(
     image: &RowImage<'_>,
-    level: Level,
+    options: EncoderOptions,
 ) -> Result<(OutputInfo, Option<Vec<u8>>), Box<dyn Error>> {
+    let level = options.level;
     match (image.color, image.depth) {
         (ColorType::Indexed, BitDepth::Sixteen)
         | (
@@ -1225,7 +1372,7 @@ fn prepare(
     {
         return Err("pixel buffer does not match image dimensions".into());
     }
-    let reduced = reduce(image);
+    let reduced = reduce(image, options.preserve_color_space);
     // Fastest sends the reduced raster directly to the filter pass.
     if matches!(level, Level::Fastest)
         && let Some((color, depth, pixels)) = reduced
@@ -1258,7 +1405,10 @@ fn prepare(
     };
     let reduce_colors = !matches!(level, Level::Fastest);
     let indexed = if reduce_colors
-        && !(matches!(level, Level::Fast) && image.color == ColorType::Grayscale)
+        && !(matches!(
+            image.color,
+            ColorType::Grayscale | ColorType::GrayscaleAlpha
+        ) && (matches!(level, Level::Fast) || options.preserve_color_space))
     {
         palette::try_index(&image).or_else(|| {
             if matches!(level, Level::Higher | Level::MaxEffort) {
