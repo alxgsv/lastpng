@@ -1,6 +1,28 @@
 use std::{ffi::c_void, ptr::NonNull};
 
 unsafe extern "C" {
+    fn lastpng_model_zlib(
+        pixels: *const u8,
+        bytes: usize,
+        height: usize,
+        bpp: std::ffi::c_uint,
+        hidden_rgb: bool,
+        out: *mut u8,
+        capacity: usize,
+        weights: *const f32,
+        header: *const f32,
+        colors: *const f32,
+    ) -> usize;
+    #[cfg(test)]
+    fn lastpng_predict_zlib(
+        pixels: *const u8,
+        bytes: usize,
+        height: usize,
+        bpp: std::ffi::c_uint,
+        hidden_rgb: bool,
+        out: *mut u8,
+        capacity: usize,
+    ) -> usize;
     fn lastpng_adler32(initial: u32, src: *const u8, len: usize) -> u32;
     fn lastpng_alloc_compressor(effort: std::ffi::c_int) -> *mut c_void;
     fn lastpng_free_compressor(compressor: *mut c_void);
@@ -18,6 +40,73 @@ unsafe extern "C" {
 
 pub(super) fn adler32(data: &[u8]) -> u32 {
     unsafe { lastpng_adler32(1, data.as_ptr(), data.len()) }
+}
+
+#[cfg(test)]
+pub(super) fn predict(pixels: &[u8], stride: usize, bpp: usize, rgba8: bool) -> Option<Vec<u8>> {
+    let height = pixels.len() / stride;
+    let size = pixels.len().checked_add(height)?;
+    let hidden = rgba8 && pixels.chunks_exact(4).any(|p| p[3] == 0);
+    let mut output = vec![0; unsafe { lastpng_row_bound(size) }];
+    let n = unsafe {
+        lastpng_predict_zlib(
+            pixels.as_ptr(),
+            stride,
+            height,
+            bpp as _,
+            hidden,
+            output.as_mut_ptr(),
+            output.len(),
+        )
+    };
+    if n == 0 {
+        return None;
+    }
+    output.truncate(n);
+    Some(output)
+}
+
+pub(super) fn model(
+    image: &crate::Image<'_>,
+    source: &crate::Image<'_>,
+    stride: usize,
+    bpp: usize,
+) -> Option<Vec<u8>> {
+    let height = image.height as usize;
+    let size = image.pixels.len().checked_add(height)?;
+    if size > i32::MAX as usize {
+        return None;
+    }
+    let (header, colors) = crate::row_model::color_features(image, stride)?;
+    let mut inputs = [0.0; 20];
+    inputs[..18].copy_from_slice(&header);
+    if image.depth == crate::BitDepth::Eight
+        && matches!(image.color, crate::ColorType::Rgb | crate::ColorType::Rgba)
+    {
+        inputs[18..].copy_from_slice(&crate::row_model::pair_margins(source, bpp));
+    }
+    let mut output = vec![0; unsafe { lastpng_row_bound(size) }];
+    let n = unsafe {
+        lastpng_model_zlib(
+            image.pixels.as_ptr(),
+            stride,
+            height,
+            bpp as _,
+            image.color == crate::ColorType::Rgba
+                && image.depth == crate::BitDepth::Eight
+                && image.pixels.chunks_exact(4).any(|p| p[3] == 0),
+            output.as_mut_ptr(),
+            output.len(),
+            crate::row_model::WEIGHTS.as_ptr(),
+            inputs.as_ptr(),
+            colors.as_ptr().cast(),
+        )
+    };
+    if n == 0 {
+        return None;
+    }
+    output.truncate(n);
+    Some(output)
 }
 
 pub(super) struct FilterProbe {

@@ -59,6 +59,22 @@ struct MATCHFINDER_ALIGNED ht_matchfinder {
 			 [HT_MATCHFINDER_BUCKET_SIZE];
 };
 
+struct ht_undo_entry {
+	u16 hash;
+	mf_pos_t old[HT_MATCHFINDER_BUCKET_SIZE];
+};
+
+static forceinline void
+ht_save_bucket(struct ht_matchfinder *mf, u32 hash, struct ht_undo_entry **undo)
+{
+	if (undo) {
+		STATIC_ASSERT(HT_MATCHFINDER_HASH_ORDER <= 16);
+		(*undo)->hash = hash;
+		memcpy((*undo)->old, mf->hash_tab[hash], sizeof((*undo)->old));
+		++*undo;
+	}
+}
+
 static forceinline void
 ht_matchfinder_init(struct ht_matchfinder *mf)
 {
@@ -81,7 +97,7 @@ ht_matchfinder_longest_match(struct ht_matchfinder * const mf,
 			     const u32 max_len,
 			     const u32 nice_len,
 			     u32 * const next_hash,
-			     u32 * const offset_ret)
+			     u32 * const offset_ret, struct ht_undo_entry **undo)
 {
 	u32 best_len = 0;
 	const u8 *best_matchptr = in_next;
@@ -112,6 +128,7 @@ ht_matchfinder_longest_match(struct ht_matchfinder * const mf,
 	cutoff = cur_pos - MATCHFINDER_WINDOW_SIZE;
 
 	hash = *next_hash;
+	ht_save_bucket(mf, hash, undo);
 	STATIC_ASSERT(HT_MATCHFINDER_REQUIRED_NBYTES == 5);
 	*next_hash = lz_hash(get_unaligned_le32(in_next + 1),
 			     HT_MATCHFINDER_HASH_ORDER);
@@ -200,7 +217,7 @@ ht_matchfinder_skip_bytes(struct ht_matchfinder * const mf,
 			  const u8 *in_next,
 			  const u8 * const in_end,
 			  const u32 count,
-			  u32 * const next_hash)
+			  u32 * const next_hash, struct ht_undo_entry **undo)
 {
 	s32 cur_pos = in_next - *in_base_p;
 	u32 hash;
@@ -218,6 +235,7 @@ ht_matchfinder_skip_bytes(struct ht_matchfinder * const mf,
 
 	hash = *next_hash;
 	do {
+		ht_save_bucket(mf, hash, undo);
 		for (i = HT_MATCHFINDER_BUCKET_SIZE - 1; i > 0; i--)
 			mf->hash_tab[hash][i] = mf->hash_tab[hash][i - 1];
 		mf->hash_tab[hash][0] = cur_pos;

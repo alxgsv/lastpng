@@ -2458,29 +2458,37 @@ deflate_compress_none(const u8 *in, size_t in_nbytes,
  * splitting algorithm and just uses fixed length blocks.  c->max_search_depth
  * has no effect with this algorithm, as it is hardcoded in ht_matchfinder.h.
  */
+struct deflate_fast_cursor {
+	size_t next, base, block;
+	unsigned seq, next_hash;
+};
+
 static void
-deflate_compress_fastest(struct libdeflate_compressor * restrict c,
-			 const u8 *in, size_t in_nbytes,
-			 struct deflate_output_bitstream *os)
+deflate_fast_init(struct libdeflate_compressor *c)
 {
-	const u8 *in_next = in;
-	const u8 *in_end = in_next + in_nbytes;
-	const u8 *in_cur_base = in_next;
+	ht_matchfinder_init(&c->p.f.ht_mf);
+	deflate_begin_sequences(c, c->p.f.sequences);
+}
+
+/* Pause only between complete tokens. The normal one-shot path runs to end. */
+static forceinline void
+deflate_fast_run(struct libdeflate_compressor *c, const u8 *in, size_t len,
+		 struct deflate_output_bitstream *os, struct deflate_fast_cursor *pos,
+		 size_t stop, struct ht_undo_entry **undo)
+{
+	const u8 *in_next = in + pos->next;
+	const u8 *in_end = in + len;
+	const u8 *in_cur_base = in + pos->base;
+	const u8 *block = in + pos->block;
+	struct deflate_sequence *seq = c->p.f.sequences + pos->seq;
 	u32 max_len = DEFLATE_MAX_MATCH_LEN;
 	u32 nice_len = MIN(c->nice_match_length, max_len);
-	u32 next_hash = 0;
+	u32 next_hash = pos->next_hash;
 
-	ht_matchfinder_init(&c->p.f.ht_mf);
-
-	do {
-		/* Starting a new DEFLATE block */
-
-		const u8 * const in_block_begin = in_next;
-		const u8 * const in_max_block_end = choose_max_block_end(
-				in_next, in_end, FAST_SOFT_MAX_BLOCK_LENGTH);
-		struct deflate_sequence *seq = c->p.f.sequences;
-
-		deflate_begin_sequences(c, seq);
+	while (in_next < in + stop) {
+		const u8 *block_end = choose_max_block_end(block, in_end,
+							  FAST_SOFT_MAX_BLOCK_LENGTH);
+		const u8 *parse_end = MIN(block_end, in + stop);
 
 		do {
 			u32 length;
@@ -2504,7 +2512,7 @@ deflate_compress_fastest(struct libdeflate_compressor * restrict c,
 							      max_len,
 							      nice_len,
 							      &next_hash,
-							      &offset);
+							      &offset, undo);
 			if (length) {
 				/* Match found */
 				deflate_choose_match(c, length, offset, false,
@@ -2514,7 +2522,7 @@ deflate_compress_fastest(struct libdeflate_compressor * restrict c,
 							  in_next + 1,
 							  in_end,
 							  length - 1,
-							  &next_hash);
+							  &next_hash, undo);
 				in_next += length;
 			} else {
 				/* No match found */
@@ -2522,14 +2530,33 @@ deflate_compress_fastest(struct libdeflate_compressor * restrict c,
 						       seq);
 			}
 
-			/* Check if it's time to output another block. */
-		} while (in_next < in_max_block_end &&
+		} while (in_next < parse_end &&
 			 seq < &c->p.f.sequences[FAST_SEQ_STORE_LENGTH]);
 
-		deflate_finish_block(c, os, in_block_begin,
-				     in_next - in_block_begin,
-				     c->p.f.sequences, in_next == in_end);
-	} while (in_next != in_end && !os->overflow);
+		if (in_next >= block_end || seq == &c->p.f.sequences[FAST_SEQ_STORE_LENGTH]) {
+			deflate_finish_block(c, os, block, in_next - block,
+					     c->p.f.sequences, in_next == in_end);
+			if (in_next == in_end || os->overflow)
+				return;
+			block = in_next;
+			seq = c->p.f.sequences;
+			deflate_begin_sequences(c, seq);
+		}
+	}
+	pos->next = in_next - in;
+	pos->base = in_cur_base - in;
+	pos->block = block - in;
+	pos->seq = seq - c->p.f.sequences;
+	pos->next_hash = next_hash;
+}
+
+static void
+deflate_compress_fastest(struct libdeflate_compressor *restrict c,
+			 const u8 *in, size_t len, struct deflate_output_bitstream *os)
+{
+	struct deflate_fast_cursor pos = {0};
+	deflate_fast_init(c);
+	deflate_fast_run(c, in, len, os, &pos, len, NULL);
 }
 
 /*
@@ -3358,7 +3385,7 @@ deflate_set_initial_costs(struct libdeflate_compressor *c,
  * saved.
  */
 static void
-deflate_find_min_cost_path(struct libdeflate_compressor *c,
+deflate_price_paths(struct libdeflate_compressor *c,
 			   const u32 block_length,
 			   const struct lz_match *cache_ptr)
 {
@@ -3425,7 +3452,14 @@ deflate_find_min_cost_path(struct libdeflate_compressor *c,
 		}
 		cur_node->cost_to_end = best_cost_to_end;
 	} while (cur_node != &c->p.n.optimum_nodes[0]);
+}
 
+static void
+deflate_find_min_cost_path(struct libdeflate_compressor *c,
+			   const u32 block_length,
+			   const struct lz_match *cache_ptr)
+{
+	deflate_price_paths(c, block_length, cache_ptr);
 	deflate_reset_symbol_frequencies(c);
 	deflate_tally_item_list(c, block_length);
 	deflate_make_huffman_codes(&c->freqs, &c->codes);
