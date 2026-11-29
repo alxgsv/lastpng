@@ -334,24 +334,35 @@ def main():
                                ((*key, repeats) for key in keys))
     overrides = {(path, encoder, preset): count for path, encoder, preset, count
                  in db.execute("SELECT path,encoder,preset,repeats FROM repeat_overrides")}
-    if legacy:
-        complete = set(db.execute("SELECT path,encoder,preset,repeat FROM measurements WHERE status='ok'"))
-    else:
-        complete = set(db.execute("SELECT path,encoder,preset,repeat FROM attempts WHERE error IS NULL"))
+    observations = (db.execute("SELECT path,encoder,preset,repeat,status='ok' FROM measurements") if legacy else
+                    db.execute("SELECT path,encoder,preset,repeat,error IS NULL FROM attempts"))
+    started = set()
+    complete = set()
+    for path, encoder, preset, repeat, ok in observations:
+        started.add((path, encoder, preset))
+        if ok:
+            complete.add((path, encoder, preset, repeat))
     selected_paths = {r["path"] for r in rows}
     complete = {job for job in complete if job[0] in selected_paths and job[2] in encoders.get(job[1], ())}
     jobs = []
+    new_overrides = []
     for row in rows:
         allow_repeats = legacy or pixel_bytes(row) <= repeat_max_mb * 1_000_000
         for encoder, presets in encoders.items():
             for preset in presets:
-                repeats = overrides.get((row["path"], encoder, preset), default_repeats)
-                if args.repeats is not None and args.repeats != repeats:
-                    parser.error("repeat count differs for selected measurements; omit --repeats to resume or use --overwrite")
+                key = (row["path"], encoder, preset)
+                repeats = overrides.get(key, default_repeats)
+                if allow_repeats and args.repeats is not None and args.repeats != repeats:
+                    if key in started or key in overrides:
+                        parser.error("repeat count differs for selected measurements; omit --repeats to resume or use --overwrite")
+                    repeats = args.repeats
+                    new_overrides.append((*key, repeats))
                 for repeat in range(1, (repeats if allow_repeats else 1) + 1):
                     job = (row["path"], encoder, preset, repeat)
                     if job not in complete:
                         jobs.append(job)
+    with db:
+        db.executemany("INSERT INTO repeat_overrides VALUES (?,?,?,?)", new_overrides)
     rng = random.Random(71)
     rng.shuffle(jobs)
     print(f"{len(jobs)} pending measurements", flush=True)
