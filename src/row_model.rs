@@ -1,9 +1,9 @@
 use crate::{ColorType, Image};
-use std::collections::HashSet;
+use std::{collections::HashSet, ffi::c_void, ptr::NonNull};
 
 // Input-major weights for 64 inputs × 24 ReLU units, followed by 24 biases
 // and 24 output weights. Decode at compile time, including on big-endian hosts.
-pub(super) static WEIGHTS: [f32; 1584] = {
+static WEIGHTS: [f32; 1584] = {
     let bytes: &[u8; 6336] = include_bytes!("../models/higher.f32le");
     let mut weights = [0.0; 1584];
     let mut i = 0;
@@ -17,7 +17,7 @@ pub(super) static WEIGHTS: [f32; 1584] = {
 
 // Sample the original color values, even if the encoder later replaces RGB
 // beneath zero alpha with a transparency key. Pairs never cross a row.
-pub(super) fn pair_margins(source: &Image<'_>, channels: usize) -> [f32; 2] {
+fn pair_margins(source: &Image<'_>, channels: usize) -> [f32; 2] {
     let width = source.width as usize;
     let height = source.height as usize;
     let input_channels = source.color.samples();
@@ -118,10 +118,7 @@ impl Colors {
     }
 }
 
-pub(super) fn color_features(
-    image: &Image<'_>,
-    stride: usize,
-) -> Option<([f32; 18], Vec<[f32; 5]>)> {
+fn color_features(image: &Image<'_>, stride: usize) -> Option<([f32; 18], Vec<[f32; 5]>)> {
     let width = image.width as usize;
     let depth = image.depth as usize;
     let channels = image.color.samples();
@@ -145,8 +142,14 @@ pub(super) fn color_features(
     let mut global = Colors::default();
     let mut rows = Vec::new();
     rows.try_reserve_exact(image.height as usize).ok()?;
-    for raw in image.pixels.chunks_exact(stride) {
-        let mut row = Colors::default();
+    let mut input = image.pixels.chunks_exact(stride).peekable();
+    let mut distinct = HashSet::new();
+    while let Some(raw) = input.next() {
+        let mut row = Colors {
+            distinct,
+            ..Colors::default()
+        };
+        let mut last_color = u64::MAX;
         for x in 0..width {
             let sample = |c: usize| -> u32 {
                 let i = x * channels + c;
@@ -214,27 +217,39 @@ pub(super) fn color_features(
                 let id = color_ids[v as usize] as usize;
                 row.small_colors[id / 64] |= 1 << (id % 64);
             } else {
-                row.distinct.insert(
-                    (u64::from(rgb[0]) << 32) | (u64::from(rgb[1]) << 16) | u64::from(rgb[2]),
-                );
+                let color =
+                    (u64::from(rgb[0]) << 32) | (u64::from(rgb[1]) << 16) | u64::from(rgb[2]);
+                if color != last_color {
+                    row.distinct.insert(color);
+                    last_color = color;
+                }
             }
         }
-        rows.push(row.finish(width));
-        global.nonopaque += row.nonopaque;
-        global.visible += row.visible;
-        for (s, v) in global.sum.iter_mut().zip(row.sum) {
-            *s += v;
-        }
-        for (s, v) in global.products.iter_mut().zip(row.products) {
-            *s += v;
+        let features = row.finish(width);
+        // Identical scanlines contribute identical features. Accumulate their
+        // moments in row order to preserve floating-point rounding.
+        loop {
+            rows.push(features);
+            global.nonopaque += row.nonopaque;
+            global.visible += row.visible;
+            for (s, v) in global.sum.iter_mut().zip(row.sum) {
+                *s += v;
+            }
+            for (s, v) in global.products.iter_mut().zip(row.products) {
+                *s += v;
+            }
+            if input.next_if_eq(&raw).is_none() {
+                break;
+            }
         }
         if small {
             for (all, used) in global.small_colors.iter_mut().zip(row.small_colors) {
                 *all |= used;
             }
         } else {
-            global.distinct.extend(row.distinct);
+            global.distinct.extend(row.distinct.drain());
         }
+        distinct = row.distinct;
     }
     let mut head = [0.0; 18];
     for (i, c) in [0, 2, 3, 4, 6].into_iter().enumerate() {
@@ -249,6 +264,393 @@ pub(super) fn color_features(
     head[12] = image.palette.map_or(0, |p| p.len() / 3) as f32 / 256.0;
     head[13..].copy_from_slice(&global.finish(width.checked_mul(rows.len())?));
     Some((head, rows))
+}
+
+unsafe extern "C" {
+    fn lastpng_model_dict_new(bytes: usize) -> *mut c_void;
+    fn lastpng_model_dict_free(dict: *mut c_void);
+    fn lastpng_model_dict_probe(
+        dict: *mut c_void,
+        prefix: *const u8,
+        len: usize,
+        planes: *const u8,
+        stride: usize,
+        matches: *mut [u8; 3],
+        occupancy: *mut f32,
+    );
+}
+
+struct Dictionary(NonNull<c_void>);
+
+impl Drop for Dictionary {
+    fn drop(&mut self) {
+        unsafe { lastpng_model_dict_free(self.0.as_ptr()) }
+    }
+}
+
+#[derive(Clone, Default)]
+struct RowFeatures {
+    sample: [[f32; 4]; 5],
+    gap: [[f32; 3]; 5],
+    vote: [usize; 3],
+}
+
+struct Counts {
+    pairs: Vec<u32>,
+    touched: Vec<u16>,
+}
+
+fn count_log(n: u32) -> i64 {
+    if n == 0 {
+        return 0;
+    }
+    let k = n.ilog2();
+    i64::from(n) * i64::from(k) + 2 * i64::from(n - (1 << k))
+}
+
+impl Counts {
+    fn describe(&mut self, planes: &[u8], stride: usize) -> RowFeatures {
+        let bytes = stride - 1;
+        let width = bytes.min(12);
+        let mut features = RowFeatures::default();
+        let mut scores = [[0i64; 3]; 5];
+        for (f, plane) in planes.chunks_exact(stride).enumerate() {
+            // Flat residuals are frequent after Up and Sub. Only the filter
+            // byte can contribute a second symbol or byte pair.
+            if plane[1..].iter().all(|&b| b == 0) {
+                let tagged = usize::from(f != 0);
+                scores[f] = [
+                    count_log((stride - tagged) as u32),
+                    -1 - i64::from(f != 0 && bytes > 1),
+                    count_log((bytes - tagged) as u32),
+                ];
+                features.sample[f] = [0.0, 1.0, 1.0, f32::from(width > 1)];
+                continue;
+            }
+            let mut counts = [0u32; 256];
+            counts[plane[0] as usize] = 1;
+            for pair in plane.windows(2) {
+                counts[pair[1] as usize] += 1;
+                let key = u16::from_be_bytes([pair[0], pair[1]]);
+                let count = &mut self.pairs[usize::from(key)];
+                if *count == 0 {
+                    self.touched.push(key);
+                }
+                *count += 1;
+            }
+            scores[f][0] = counts.iter().copied().map(count_log).sum();
+            scores[f][1] = -(self.touched.len() as i64);
+            for key in self.touched.drain(..) {
+                scores[f][2] += count_log(std::mem::take(&mut self.pairs[usize::from(key)]));
+            }
+            let (mut magnitude, mut zeros, mut small, mut equal) = (0u32, 0u32, 0u32, 0u32);
+            // Short rows give the same patch at all eight sample positions.
+            let patches = if width == bytes { 1 } else { 8 };
+            for a in 0..patches {
+                let k = 1 + (2 * a + 1) * (bytes - width) / 16;
+                let patch = &plane[k..k + width];
+                let mut sample = |p: &[u8]| {
+                    for &v in p {
+                        let m = v.min(v.wrapping_neg());
+                        magnitude += u32::from(m);
+                        zeros += u32::from(v == 0);
+                        small += u32::from(m <= 2);
+                    }
+                    equal += p.windows(2).filter(|v| v[0] == v[1]).count() as u32;
+                };
+                if width == 12 {
+                    sample(&patch[..12]);
+                } else {
+                    sample(patch);
+                }
+            }
+            features.sample[f] = [
+                magnitude as f32 / (patches * width * 128) as f32,
+                zeros as f32 / (patches * width) as f32,
+                small as f32 / (patches * width) as f32,
+                if width > 1 {
+                    equal as f32 / (patches * (width - 1)) as f32
+                } else {
+                    0.0
+                },
+            ];
+        }
+        let any = planes[1..stride].iter().any(|&v| v != 0);
+        for j in 0..3 {
+            let mut best = 0;
+            for f in 1..5 {
+                if scores[f][j] > scores[best][j] {
+                    best = f;
+                }
+            }
+            features.vote[j] = if any { best } else { 0 };
+            for f in 0..5 {
+                features.gap[f][j] =
+                    ((scores[best][j] - scores[f][j]) as f64 / stride as f64) as f32;
+            }
+        }
+        features
+    }
+}
+
+fn add_inputs(hidden: &mut [f32; 24], start: usize, values: &[f32]) {
+    for (&value, weights) in values.iter().zip(WEIGHTS[start * 24..].chunks_exact(24)) {
+        if value == 0.0 {
+            continue;
+        }
+        for (unit, &weight) in hidden.iter_mut().zip(weights) {
+            *unit = accumulate(value, weight, *unit);
+        }
+    }
+}
+
+// Match the native parser build's multiply-add on targets with hardware FMA.
+#[inline]
+fn accumulate(value: f32, weight: f32, sum: f32) -> f32 {
+    if cfg!(any(
+        target_feature = "fma",
+        all(target_arch = "aarch64", target_feature = "neon")
+    )) {
+        value.mul_add(weight, sum)
+    } else {
+        value * weight + sum
+    }
+}
+
+struct RowModel {
+    rows: Vec<RowFeatures>,
+    votes: [[usize; 3]; 5],
+    header_hidden: [f32; 24],
+    pair_margins: [f32; 2],
+    last: usize,
+    run: usize,
+}
+
+impl RowModel {
+    fn choose(
+        &mut self,
+        y: usize,
+        stride: usize,
+        bpp: usize,
+        colors: &[f32; 5],
+        matches: [[u8; 3]; 5],
+        occupancy: [f32; 2],
+    ) -> usize {
+        let height = self.rows.len();
+        let next = (y + 1).min(height - 1);
+        let future = &self.rows[next..(next + 8).min(height)];
+        let nearby = &self.rows[y.saturating_sub(8)..(y + 9).min(height)];
+        let mut nearby_votes = [[0u8; 3]; 5];
+        for row in nearby {
+            for (j, &f) in row.vote.iter().enumerate() {
+                nearby_votes[f][j] += 1;
+            }
+        }
+        let mut row_hidden = self.header_hidden;
+        add_inputs(&mut row_hidden, 18, colors);
+        let mut best = f32::INFINITY;
+        let mut winner = 0;
+        for f in 0..5 {
+            // Feature indices and accumulation order match the training weights.
+            let mut x = [0.0; 62];
+            x[23..27].copy_from_slice(&self.rows[y].sample[f]);
+            x[27..29].copy_from_slice(&self.rows[next].sample[f][..2]);
+            x[29..31].copy_from_slice(&self.rows[(y + 4).min(height - 1)].sample[f][..2]);
+            x[31 + f] = 1.0;
+            x[36] = bpp as f32 / 8.0;
+            x[37] = ((stride as f64).log2() / 16.0) as f32;
+            x[38] = (y as f64 / height as f64) as f32;
+            x[39] = matches[f][0] as f32 / 8.0;
+            x[40] = matches[f][1] as f32 / 8.0;
+            x[41] = matches[f][2] as f32 / 128.0;
+            x[42..44].copy_from_slice(&occupancy);
+            x[44] = (y * stride).min(32768) as f32 / 32768.0;
+            x[45] = (y != 0 && self.last == f) as u8 as f32;
+            x[46] = x[45] * self.run.min(32) as f32 / 32.0;
+            for j in 0..3 {
+                x[47 + j] = self.rows[y].gap[f][j];
+                x[50 + j] = (future.iter().map(|r| f64::from(r.gap[f][j])).sum::<f64>()
+                    / future.len() as f64) as f32;
+                x[53 + j] = (self.rows[y].vote[j] == f) as u8 as f32;
+                x[56 + j] = f32::from(nearby_votes[f][j]) / nearby.len() as f32;
+                x[59 + j] = self.votes[f][j] as f32 / height as f32;
+            }
+            let mut hidden = row_hidden;
+            add_inputs(&mut hidden, 23, &x[23..]);
+            if f == 0 {
+                add_inputs(&mut hidden, 62, &self.pair_margins);
+            }
+            let mut score = x[23];
+            for (unit, &weight) in hidden.into_iter().zip(&WEIGHTS[65 * 24..]) {
+                score = accumulate(unit.max(0.0), weight, score);
+            }
+            if score < best {
+                best = score;
+                winner = f;
+            }
+        }
+        self.run = if self.last == winner { self.run + 1 } else { 1 };
+        self.last = winner;
+        winner
+    }
+}
+
+// Each filter reconstructs its own RGB values beneath fully transparent pixels.
+fn hidden_candidates(raw: &[u8], above: &[u8], planes: &mut [u8], recon: &mut [u8]) {
+    for (f, (plane, row)) in planes
+        .chunks_exact_mut(raw.len() + 1)
+        .zip(recon.chunks_exact_mut(raw.len()))
+        .enumerate()
+    {
+        for x in 0..raw.len() {
+            let left = if x >= 4 { row[x - 4] } else { 0 };
+            let corner = if x >= 4 { above[x - 4] } else { 0 };
+            let pred = match f {
+                0 => 0,
+                1 => left,
+                2 => above[x],
+                3 => ((left as u16 + above[x] as u16) / 2) as u8,
+                _ => crate::paeth(left, above[x], corner),
+            };
+            row[x] = if x % 4 != 3 && raw[x | 3] == 0 {
+                pred
+            } else {
+                raw[x]
+            };
+            plane[x + 1] = row[x].wrapping_sub(pred);
+        }
+    }
+}
+
+pub(super) fn compress(
+    image: &Image<'_>,
+    source: &Image<'_>,
+    bytes: usize,
+    bpp: usize,
+) -> Option<Vec<u8>> {
+    let height = image.height as usize;
+    let size = image.pixels.len().checked_add(height)?;
+    if size > i32::MAX as usize {
+        return None;
+    }
+    let dict = Dictionary(NonNull::new(unsafe { lastpng_model_dict_new(bytes) })?);
+    let (header, colors) = color_features(image, bytes)?;
+    let mut model = RowModel {
+        rows: Vec::new(),
+        votes: [[0; 3]; 5],
+        header_hidden: WEIGHTS[64 * 24..65 * 24].try_into().unwrap(),
+        pair_margins: if image.depth == crate::BitDepth::Eight
+            && matches!(image.color, ColorType::Rgb | ColorType::Rgba)
+        {
+            pair_margins(source, bpp)
+        } else {
+            [0.0; 2]
+        },
+        last: 0,
+        run: 0,
+    };
+    add_inputs(&mut model.header_hidden, 0, &header);
+    model.rows.try_reserve_exact(height).ok()?;
+    let stride = bytes + 1;
+    let mut planes = vec![0; 5 * stride];
+    let mut previous = vec![0; bytes];
+    let mut above = previous.as_slice();
+    let mut counts = Counts {
+        pairs: vec![0; 65536],
+        touched: Vec::with_capacity(bytes.min(65536)),
+    };
+    let mut previous_repeated = false;
+    for raw in image.pixels.chunks_exact(bytes) {
+        let repeated = raw == above;
+        let features = if repeated && previous_repeated {
+            model.rows.last()?.clone()
+        } else {
+            for (f, plane) in planes.chunks_exact_mut(stride).enumerate() {
+                plane[0] = f as u8;
+                crate::filter_span(raw, above, bpp, f as u8, 0, &mut plane[1..]);
+            }
+            counts.describe(&planes, stride)
+        };
+        previous_repeated = repeated;
+        for (j, &vote) in features.vote.iter().enumerate() {
+            model.votes[vote][j] += 1;
+        }
+        model.rows.push(features);
+        above = raw;
+    }
+    let rgba8 = image.depth == crate::BitDepth::Eight && image.color == ColorType::Rgba;
+    let mut recon = Vec::new();
+    let mut previous_hidden = false;
+    let mut filtered = Vec::new();
+    filtered.try_reserve_exact(size).ok()?;
+    for (y, raw) in image.pixels.chunks_exact(bytes).enumerate() {
+        let hidden = rgba8 && raw.chunks_exact(4).any(|p| p[3] == 0);
+        let above = if previous_hidden || y == 0 {
+            &previous
+        } else {
+            &image.pixels[(y - 1) * bytes..y * bytes]
+        };
+        let sparse = !hidden && !previous_hidden && bytes >= 512;
+        if hidden {
+            recon.resize(5 * bytes, 0);
+            hidden_candidates(raw, above, &mut planes, &mut recon);
+        } else {
+            for (f, plane) in planes.chunks_exact_mut(stride).enumerate() {
+                if sparse {
+                    for a in 0..8 {
+                        let start = (2 * a + 1) * (stride - 5) / 16;
+                        let end = (start + 16).min(bytes);
+                        crate::filter_span(
+                            raw,
+                            above,
+                            bpp,
+                            f as u8,
+                            start,
+                            &mut plane[1 + start..1 + end],
+                        );
+                    }
+                } else {
+                    crate::filter_span(raw, above, bpp, f as u8, 0, &mut plane[1..]);
+                }
+            }
+        }
+        if hidden || previous_hidden {
+            for (j, &vote) in model.rows[y].vote.iter().enumerate() {
+                model.votes[vote][j] -= 1;
+            }
+            model.rows[y] = counts.describe(&planes, stride);
+            for (j, &vote) in model.rows[y].vote.iter().enumerate() {
+                model.votes[vote][j] += 1;
+            }
+        }
+        let mut matches = [[0; 3]; 5];
+        let mut occupancy = [0.0; 2];
+        // One synchronous probe per row. The prefix grows by exactly one stride
+        // between probes; C retains only positions, never pointers to the slices.
+        unsafe {
+            lastpng_model_dict_probe(
+                dict.0.as_ptr(),
+                filtered.as_ptr(),
+                filtered.len(),
+                planes.as_ptr(),
+                stride,
+                matches.as_mut_ptr(),
+                occupancy.as_mut_ptr(),
+            );
+        }
+        let f = model.choose(y, stride, bpp, &colors[y], matches, occupancy);
+        let winner = &mut planes[f * stride..(f + 1) * stride];
+        if sparse {
+            crate::filter_span(raw, above, bpp, f as u8, 0, &mut winner[1..]);
+        }
+        filtered.extend_from_slice(winner);
+        if hidden {
+            previous.copy_from_slice(&recon[f * bytes..(f + 1) * bytes]);
+        }
+        previous_hidden = hidden;
+    }
+    drop(dict);
+    crate::row_deflate::compress(&filtered, stride, 11).ok()
 }
 
 #[cfg(test)]

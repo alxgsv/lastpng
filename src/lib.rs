@@ -152,6 +152,45 @@ fn fixed_rows<'a>(
     out
 }
 
+// Filter a complete row or just the span sampled by the row model.
+fn filter_span(raw: &[u8], above: &[u8], bpp: usize, filter: u8, start: usize, dst: &mut [u8]) {
+    let end = start + dst.len();
+    let first = bpp.clamp(start, end);
+    let prefix = first - start;
+    let bytes = &raw[start..end];
+    let up = &above[start..end];
+    match filter {
+        0 => dst.copy_from_slice(bytes),
+        1 => {
+            dst[..prefix].copy_from_slice(&bytes[..prefix]);
+            for (i, v) in dst[prefix..].iter_mut().enumerate() {
+                *v = raw[first + i].wrapping_sub(raw[first + i - bpp]);
+            }
+        }
+        2 => {
+            for ((v, &x), &b) in dst.iter_mut().zip(bytes).zip(up) {
+                *v = x.wrapping_sub(b);
+            }
+        }
+        3 | 4 => {
+            for i in 0..prefix {
+                dst[i] = bytes[i].wrapping_sub(if filter == 3 { up[i] / 2 } else { up[i] });
+            }
+            for (i, v) in dst[prefix..].iter_mut().enumerate() {
+                let x = first + i;
+                let left = raw[x - bpp];
+                let pred = if filter == 3 {
+                    ((left as u16 + above[x] as u16) / 2) as u8
+                } else {
+                    paeth(left, above[x], above[x - bpp])
+                };
+                *v = raw[x].wrapping_sub(pred);
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
 fn bigram_rows<'a>(data: &'a [u8], stride: usize, bpp: usize, mut prev: &'a [u8]) -> Vec<u8> {
     let mut output = Vec::with_capacity(data.len() + data.len() / stride);
     // A new generation counts each adjacent byte pair once per filter and row.
@@ -173,40 +212,7 @@ fn bigram_rows<'a>(data: &'a [u8], stride: usize, bpp: usize, mut prev: &'a [u8]
                 generation += 1;
                 candidate[0] = filter;
                 let dst = &mut candidate[1..];
-                let prefix = bpp.min(stride);
-                match filter {
-                    0 => dst.copy_from_slice(row),
-                    1 => {
-                        dst[..prefix].copy_from_slice(&row[..prefix]);
-                        for ((out, &v), &a) in dst[prefix..].iter_mut().zip(&row[prefix..]).zip(row)
-                        {
-                            *out = v.wrapping_sub(a);
-                        }
-                    }
-                    2 => {
-                        for ((out, &v), &b) in dst.iter_mut().zip(row).zip(prev) {
-                            *out = v.wrapping_sub(b);
-                        }
-                    }
-                    3 => {
-                        for x in 0..prefix {
-                            dst[x] = row[x].wrapping_sub(prev[x] / 2);
-                        }
-                        for x in prefix..stride {
-                            dst[x] = row[x]
-                                .wrapping_sub(((row[x - bpp] as u16 + prev[x] as u16) / 2) as u8);
-                        }
-                    }
-                    _ => {
-                        for x in 0..prefix {
-                            dst[x] = row[x].wrapping_sub(prev[x]);
-                        }
-                        for x in prefix..stride {
-                            dst[x] =
-                                row[x].wrapping_sub(paeth(row[x - bpp], prev[x], prev[x - bpp]));
-                        }
-                    }
-                }
+                filter_span(row, prev, bpp, filter, 0, dst);
                 let mut count = 0;
                 for pair in candidate.windows(2) {
                     let key = usize::from(u16::from_le_bytes([pair[0], pair[1]]));
@@ -614,50 +620,6 @@ mod tests {
     }
 
     #[test]
-    fn experimental_search_uses_the_quarter_margin_row_filter_sequence() {
-        let pixels: Vec<u8> = (0..24)
-            .flat_map(|y| {
-                (0..96).map(move |x| {
-                    let value = if y % 3 == 2 {
-                        x * y / 47
-                    } else {
-                        x / (1 + y % 4) * 47
-                    };
-                    (value + (x / 9) * (y / 5)) as u8
-                })
-            })
-            .collect();
-        let stream = row_deflate::predict(&pixels, 96, 2, false).unwrap();
-        let mut png = Vec::new();
-        let mut encoder = png::Encoder::new(&mut png, 48, 24);
-        encoder.set_color(ColorType::Grayscale);
-        encoder.set_depth(BitDepth::Sixteen);
-        let mut writer = encoder.write_header().unwrap();
-        writer.write_chunk(png::chunk::IDAT, &stream).unwrap();
-        writer.finish().unwrap();
-
-        let mut reader = png::Decoder::new(std::io::Cursor::new(&png))
-            .read_info()
-            .unwrap();
-        let mut decoded = vec![0; reader.output_buffer_size().unwrap()];
-        reader.next_frame(&mut decoded).unwrap();
-        assert_eq!(decoded, pixels);
-        let mut chunks = &png[8..];
-        let mut idat = Vec::new();
-        while !chunks.is_empty() {
-            let size = u32::from_be_bytes(chunks[..4].try_into().unwrap()) as usize;
-            if &chunks[4..8] == b"IDAT" {
-                idat.extend_from_slice(&chunks[8..8 + size]);
-            }
-            chunks = &chunks[12 + size..];
-        }
-        let rows = miniz_oxide::inflate::decompress_to_vec_zlib(&idat).unwrap();
-        let filters: Vec<_> = rows.chunks_exact(97).map(|row| row[0]).collect();
-        // The full margin chooses None on the third row of this fixture.
-        assert_eq!(filters, [1; 24]);
-    }
-
-    #[test]
     fn transparent_residuals_preserve_visible_neighbors_across_filters() {
         const WIDTH: usize = 6;
         const STRIDE: usize = WIDTH * 4;
@@ -915,7 +877,7 @@ pub fn encode(image: &Image<'_>, level: Level) -> Result<Vec<u8>, Box<dyn Error>
     let use_none =
         image.color == ColorType::Indexed && matches!(image.depth, BitDepth::Two | BitDepth::Four);
     let predicted = if matches!(level, Level::MaxEffort) && !use_none {
-        row_deflate::model(&image, source, stride, bpp)
+        row_model::compress(&image, source, stride, bpp)
     } else {
         None
     };

@@ -1,7 +1,5 @@
 fn main() {
     println!("cargo:rerun-if-changed=native/row_deflate.c");
-    println!("cargo:rerun-if-changed=native/row_predict.h");
-    println!("cargo:rerun-if-changed=native/row_model.h");
     println!("cargo:rerun-if-changed=vendor/libdeflate");
     cc::Build::new()
         .file("native/row_deflate.c")
