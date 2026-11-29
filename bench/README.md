@@ -1,8 +1,21 @@
-# Local arm64 PNG benchmark
+# PNG encoder benchmark
 
-The benchmark runs LastPNG and six reference encoder configurations on macOS. It uses existing PNGs from the sibling corpus directory. By default four Python worker threads call the encoder APIs through CFFI in the coordinator process. LastPNG, rust-png and oxipng share a Rust adapter library. OptiPNG uses mutable global state, so each worker gets its own linked instance. Each adapter measures its own work with a monotonic clock.
+The benchmark runs LastPNG and six reference encoder configurations on macOS arm64 and Linux amd64. It uses existing PNGs from the sibling corpus directory. By default four Python worker threads call the encoder APIs through CFFI in the coordinator process. LastPNG, rust-png and oxipng share a Rust adapter library. OptiPNG uses mutable global state, so each worker gets its own linked instance. Each adapter measures its own work with a monotonic clock.
 
-## Build and run
+## Linux amd64 with Docker
+
+Run from the repository root. The image contains the native reference encoders and build tools. The shell mounts the checkout at `/work`, builds the Rust adapters from the mounted sources and opens in `/work/bench`. Cargo keeps Linux build artifacts in a Docker volume. Use a native amd64 host for timing comparisons.
+
+```sh
+git submodule update --init corpus
+make -C bench docker_build
+make -C bench docker_shell
+
+# Inside the shell, measure all seven encoders and save the database in bench/.
+python benchmark.py full-amd64.sqlite --workers 4
+```
+
+## Native macOS build
 
 The recorded build used Apple M4 Pro, macOS 27.2.1, Rust 1.94.0, Apple command-line developer tools, and the Homebrew packages below. Cargo.lock pins the Rust dependencies. Run these commands from the repository root.
 
@@ -16,15 +29,14 @@ uv run --project bench --locked bench/benchmark.py bench/run-arm64.sqlite --work
 
 Use a new database filename for each new run. Every run uses the full corpus unless explicit image-size filters are supplied. By default (`--repeats 2`), inputs up to and including `--repeat-max-mb 2` (2,000,000 bytes by default) are measured twice. Larger inputs are measured once. The limit counts native pixel rows, rounding each packed row up to a whole byte before multiplying by height. A zero limit runs every image once. To continue, rerun the same command. The coordinator checks the stored settings and retries failed and missing attempts. Keep the same adapter builds and presets for a resumed run.
 
-To remeasure LastPNG across all 4,079 images, run the Make target below. It rebuilds the Rust adapter and replaces the LastPNG measurements in `bench/iteration-arm64.sqlite`. Levels 1–4 use four workers and the default repeat policy. Levels 5–6 use eight workers and one attempt per image.
+To remeasure LastPNG across all 4,079 images, run the Make target below. It rebuilds the Rust adapter and replaces the LastPNG measurements in `bench/iteration-arm64.sqlite` on arm64 or `bench/iteration-amd64.sqlite` on amd64. Levels 1–4 use four workers and the default repeat policy. Levels 5–6 use eight workers and one attempt per image.
 
 ```sh
 make -C bench iteration
 ```
 
 ```sh
-uv run --project bench --locked bench/benchmark.py bench/run-arm64.sqlite --encoder png-ng --workers 4
-uv run --project bench --locked bench/benchmark.py bench/run-arm64.sqlite --encoder png-zlib --workers 4
+uv run --project bench --locked bench/benchmark.py bench/run-arm64.sqlite --encoder png-zlib png-ng rust-png --workers 4
 ```
 
 Add `--overwrite` to clear previous results and attempts for the selected encoders, presets and files before measuring them again. The fastest new repeat wins. After an interruption, rerun the command without `--overwrite` to finish the pending measurements. Use `--overwrite --repeats 1` to switch just the selected measurements to one attempt. Their repeat counts are saved with the selection, so `--repeats` is optional when resuming.

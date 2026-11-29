@@ -645,11 +645,11 @@ fn reduce(image: &RowImage<'_>) -> Option<(ColorType, BitDepth, Vec<u8>)> {
                 return None;
             }
             if pixels.clone().all(|p| p[0] == p[1] && p[1] == p[2]) {
-                return Some((
-                    ColorType::Grayscale,
-                    BitDepth::Eight,
-                    pixels.map(|p| p[0]).collect(),
-                ));
+                let mut gray = Vec::with_capacity(image.width as usize * image.height as usize);
+                for row in data {
+                    gray.extend(row.chunks_exact(step).map(|p| p[0]));
+                }
+                return Some((ColorType::Grayscale, BitDepth::Eight, gray));
             }
             if channels == 4 {
                 let mut rgb = Vec::with_capacity(image.width as usize * image.height as usize * 3);

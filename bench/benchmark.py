@@ -20,7 +20,9 @@ from tqdm import tqdm
 
 HERE = Path(__file__).resolve().parent
 CORPUS = HERE.parent / "corpus"
-BIN = HERE / ".build/bin"
+BIN = Path(os.environ.get("LASTPNG_BENCH_BIN", HERE / ".build/bin"))
+LINUX = platform.system() == "Linux"
+LIB_EXT = "so" if LINUX else "dylib"
 PRESETS = {
     "png-zlib": ("1", "6", "9"),
     "png-ng": ("1", "6", "9"),
@@ -93,6 +95,23 @@ def record_linkage(db, ffi, encoders):
     build = BIN.parent
     db.execute("""CREATE TABLE IF NOT EXISTS linkage(
         encoder TEXT PRIMARY KEY, libpng TEXT, backend TEXT, load_commands TEXT, dyld_trace TEXT)""")
+    if LINUX:
+        loaded = {line.split()[-1] for line in Path("/proc/self/maps").read_text().splitlines()}
+        for name in ("png-zlib", "png-ng"):
+            if name not in encoders:
+                continue
+            png = build / name / "lib/libpng16.a"
+            backend = build / name.removeprefix("png-") / "lib/libz.a"
+            adapter = BIN / f"{name}.so"
+            link_map = (BIN / f"{name}.map").read_text().splitlines()
+            if str(adapter) not in loaded or not all(
+                    any(line.startswith(f"{archive}(") for line in link_map) for archive in (png, backend)):
+                raise RuntimeError(f"Missing loaded adapter or archive members for {adapter}")
+            members = [line for line in link_map if line.startswith((f"{png}(", f"{backend}("))]
+            db.execute("INSERT OR REPLACE INTO linkage VALUES (?,?,?,?,?)",
+                       (name, str(png), str(backend), "\n".join(members), str(adapter)))
+        db.commit()
+        return
     ffi.cdef("uint32_t _dyld_image_count(void); const char *_dyld_get_image_name(uint32_t);")
     dyld = ffi.dlopen(None)
     loaded = {Path(ffi.string(dyld._dyld_get_image_name(i)).decode()).resolve()
@@ -127,14 +146,14 @@ def main():
     parser.add_argument("--repeat-max-mb", type=int, help="repeat inputs up to this many decimal MB of packed pixels (default: 2)")
     parser.add_argument("--min-pixels", type=int, default=0, help="minimum width times height (inclusive)")
     parser.add_argument("--raw-bytes-below", type=int, help="only measure inputs with fewer packed pixel bytes")
-    parser.add_argument("--encoder", choices=PRESETS, action="append", help="select an encoder and its presets (repeatable)")
+    parser.add_argument("--encoder", choices=PRESETS, nargs="+", action="extend", help="select one or more encoders (repeatable)")
     parser.add_argument("--preset", nargs="+", metavar="NAME", help="select matching presets of the chosen encoders")
     parser.add_argument("--overwrite", action="store_true", help="clear and remeasure results for the selected files and encoders")
     parser.add_argument("--resume", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     ffi = FFI()
     if args.linkage_only:
-        adapters = {name: ffi.dlopen(str(BIN / f"{name}.dylib")) for name in ("png-zlib", "png-ng")}
+        adapters = {name: ffi.dlopen(str(BIN / f"{name}.{LIB_EXT}")) for name in ("png-zlib", "png-ng")}
         with sqlite3.connect(args.database) as db:
             record_linkage(db, ffi, adapters)
         return
@@ -142,7 +161,7 @@ def main():
                 void *prepare_reference(const char *);
                 void free_reference(void *);
                 long long verify_reference(const void *, const unsigned char *, size_t);""")
-    decoder = ffi.dlopen(str(BIN / "libbenchverify.dylib"))
+    decoder = ffi.dlopen(str(BIN / f"libbenchverify.{LIB_EXT}"))
     def verify_png(source, data):
         if worker.shared:
             if worker.reference == ffi.NULL:
@@ -171,12 +190,12 @@ def main():
     if "optipng" in encoders and args.workers > 4:
         parser.error("OptiPNG has four isolated native instances; use at most four workers when selecting optipng")
     ffi.cdef("long long encode_native(const char *, const char *, const char *);")
-    native = {e: ffi.dlopen(str(BIN / f"{e}.dylib")).encode_native
+    native = {e: ffi.dlopen(str(BIN / f"{e}.{LIB_EXT}")).encode_native
               for e in encoders if e in ("png-zlib", "png-ng", "zopflipng")}
     worker = threading.local()
     if "optipng" in encoders:
         # Each linked image owns a separate copy of OptiPNG's mutable C globals.
-        opt_instances = iter([ffi.dlopen(str(BIN / f"optipng-{i+1}.dylib")).encode_native
+        opt_instances = iter([ffi.dlopen(str(BIN / f"optipng-{i+1}.{LIB_EXT}")).encode_native
                               for i in range(args.workers)])
     def init_worker():
         worker.scratch = bytearray()
@@ -191,7 +210,7 @@ def main():
                 long long encode_prepared_png(const char *, const char *, void *, unsigned char **, size_t *, char *, size_t);
                 void free_png(unsigned char *, size_t);
                 _Bool inflate_idat(const unsigned char *, size_t, unsigned char *, size_t);""")
-    rust_path = HERE / "target/release/liblastpng_bench.dylib"
+    rust_path = Path(os.environ.get("CARGO_TARGET_DIR", HERE / "target")) / f"release/liblastpng_bench.{LIB_EXT}"
     rust = ffi.dlopen(str(rust_path)) if rust_path.exists() or any(e in encoders for e in rust_encoders) else None
     def inflate(idat, length):
         if len(worker.scratch) < length:
@@ -228,9 +247,15 @@ def main():
             return ns, dest.read_bytes()
         finally:
             dest.unlink(missing_ok=True)
+    if LINUX:
+        os_version = platform.system() + " " + platform.release()
+        cpu = next((line.partition(":")[2].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
+                    if line.startswith("model name")), platform.machine())
+    else:
+        os_version = platform.mac_ver()[0]
+        cpu = subprocess.check_output(["sysctl","-n","machdep.cpu.brand_string"], text=True).strip()
     run_info = (
-        "corpus-v1", platform.mac_ver()[0], platform.machine(),
-        subprocess.check_output(["sysctl","-n","machdep.cpu.brand_string"], text=True).strip(),
+        "corpus-v1", os_version, platform.machine(), cpu,
         args.workers, default_repeats, "libpng 1.6.59 + zlib 1.4 / RGBA16",
         subprocess.check_output(["rustc","-V"], text=True).strip())
     versions = ("1.6.59 + 1.4", "1.6.59 + 2.3.3", "0.18.1", "10.2.1", "7.9.1", "1.0.3", "0.1.0 (six-level presets v3)")

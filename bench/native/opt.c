@@ -2,6 +2,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include <stdint.h>
+
+static uint64_t monotonic_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC_RAW, &t);
+    return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
 
 static void quiet(const char *fmt, ...) { (void)fmt; }
 static void control(int code) { (void)code; }
@@ -16,9 +23,9 @@ long long encode_native(const char *preset, const char *source, const char *dest
     options.force = options.clobber = 1;
     options.interlace = 0;
     if (opng_initialize(&options, &ui)) return -1;
-    uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    uint64_t start = monotonic_ns();
     int status = opng_optimize(source);
-    uint64_t duration = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start;
+    uint64_t duration = monotonic_ns() - start;
     if (opng_finalize() || status) return -1;
     return (long long)duration;
 }
