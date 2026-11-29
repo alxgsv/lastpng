@@ -2521,7 +2521,7 @@ deflate_fast_run(struct libdeflate_compressor *c, const u8 *in, size_t len,
 							  &in_cur_base,
 							  in_next + 1,
 							  in_end,
-							  length - 1,
+							  length - 1, offset,
 							  &next_hash, undo);
 				in_next += length;
 			} else {

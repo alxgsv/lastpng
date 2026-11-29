@@ -26,20 +26,20 @@ The benchmark measures in-memory PNG encoding on an Apple M4 Pro using a corpus 
 | Encoder | Preset | Encode (s) | PNG (MB) | Pareto frontier |
 |---|---|---:|---:|:---:|
 | rust-png | fastest | 3.99 | 1418.88 |  |
-| **LastPNG** | 1 | 2.99 | 1279.69 | Yes |
-| rust-png | fast | 6.81 | 1167.27 |  |
-| **LastPNG** | 2 | 6.21 | 1114.90 | Yes |
+| **LastPNG** | 1 | 2.94 | 1279.69 | Yes |
+| rust-png | fast | 6.81 | 1167.27 | Yes |
 | png-zlib | 6 | 146.11 | 916.26 |  |
+| **LastPNG** | 2 | 11.47 | 914.49 | Yes |
 | rust-png | balanced | 92.70 | 903.84 |  |
 | png-ng | 6 | 60.46 | 897.06 |  |
 | rust-png | high | 239.67 | 893.23 |  |
 | png-ng | 9 | 261.66 | 886.67 |  |
-| **LastPNG** | 3 | 26.62 | 837.14 | Yes |
+| **LastPNG** | 3 | 26.53 | 837.14 | Yes |
 | OxiPNG | 0 | 94.26 | 824.74 |  |
-| **LastPNG** | 4 | 66.65 | 816.88 | Yes |
-| **LastPNG** | 5 | 280.39 | 777.22 | Yes |
+| **LastPNG** | 4 | 66.77 | 816.88 | Yes |
+| **LastPNG** | 5 | 278.30 | 777.22 | Yes |
 | OxiPNG | 1 | 385.89 | 771.33 | Yes |
-| **LastPNG** | 6 | 654.23 | 768.54 | Yes |
+| **LastPNG** | 6 | 638.87 | 768.54 | Yes |
 | OxiPNG | 2 | 808.46 | 765.07 | Yes |
 | OxiPNG | 3 | 1383.97 | 760.05 | Yes |
 | OxiPNG | 4 | 1904.69 | 757.46 | Yes |
@@ -55,16 +55,17 @@ For each LastPNG level, we compare the closest presets by total time and by tota
 
 | LastPNG level | Reference | Closest by | Time, LastPNG / reference (s) | Size, LastPNG / reference (MB) | Files won on both metrics |
 |---|---|---|---:|---:|---:|
-| 1 | rust-png fastest | Time | 2.99 / 3.99 | 1279.69 / 1418.88 | 1574 |
-| 1 | rust-png fast | Size | 2.99 / 6.81 | 1279.69 / 1167.27 | 1102 |
-| 2 | rust-png fast | Time and size | 6.21 / 6.81 | 1114.90 / 1167.27 | 1406 |
-| 3 | rust-png fast | Time | 26.62 / 6.81 | 837.14 / 1167.27 | 2 |
-| 3 | OxiPNG 0 | Size | 26.62 / 94.26 | 837.14 / 824.74 | 1202 |
-| 4 | png-ng 6 | Time | 66.65 / 60.46 | 816.88 / 897.06 | 2131 |
-| 4 | OxiPNG 0 | Size | 66.65 / 94.26 | 816.88 / 824.74 | 1874 |
-| 5 | OxiPNG 1 | Time and size | 280.39 / 385.89 | 777.22 / 771.33 | 2267 |
-| 6 | OxiPNG 2 | Time | 654.23 / 808.46 | 768.54 / 765.07 | 1734 |
-| 6 | OxiPNG 1 | Size | 654.23 / 385.89 | 768.54 / 771.33 | 401 |
+| 1 | rust-png fastest | Time | 2.94 / 3.99 | 1279.69 / 1418.88 | 1564 |
+| 1 | rust-png fast | Size | 2.94 / 6.81 | 1279.69 / 1167.27 | 1104 |
+| 2 | rust-png fast | Time | 11.47 / 6.81 | 914.49 / 1167.27 | 815 |
+| 2 | png-ng 6 | Size | 11.47 / 60.46 | 914.49 / 897.06 | 2000 |
+| 3 | rust-png fast | Time | 26.53 / 6.81 | 837.14 / 1167.27 | 2 |
+| 3 | OxiPNG 0 | Size | 26.53 / 94.26 | 837.14 / 824.74 | 1202 |
+| 4 | png-ng 6 | Time | 66.77 / 60.46 | 816.88 / 897.06 | 2124 |
+| 4 | OxiPNG 0 | Size | 66.77 / 94.26 | 816.88 / 824.74 | 1862 |
+| 5 | OxiPNG 1 | Time and size | 278.30 / 385.89 | 777.22 / 771.33 | 2260 |
+| 6 | OxiPNG 2 | Time | 638.87 / 808.46 | 768.54 / 765.07 | 1784 |
+| 6 | OxiPNG 1 | Size | 638.87 / 385.89 | 768.54 / 771.33 | 420 |
 
 ## Pillow plugin
 

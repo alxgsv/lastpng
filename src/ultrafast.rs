@@ -191,6 +191,7 @@ impl Compressor {
     }
 }
 
+#[cfg(test)]
 pub(super) fn compress(data: &[u8]) -> Vec<u8> {
     let mut compressor = Compressor::new(data.len());
     compressor.write(data);

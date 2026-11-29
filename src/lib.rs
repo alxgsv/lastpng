@@ -1509,7 +1509,7 @@ fn compress(
                 if filtered.len() <= 512 {
                     tiny::compress(&filtered, stride + 1, bpp)
                 } else {
-                    ultrafast::compress(&filtered)
+                    row_deflate::compress(&filtered, stride + 1, 1)?
                 }
             }
             Level::Balanced | Level::High | Level::Higher | Level::MaxEffort => {

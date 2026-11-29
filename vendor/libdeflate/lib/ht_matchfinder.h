@@ -48,7 +48,7 @@
 #include "matchfinder_common.h"
 
 #define HT_MATCHFINDER_HASH_ORDER	15
-#define HT_MATCHFINDER_BUCKET_SIZE	2
+#define HT_MATCHFINDER_BUCKET_SIZE	1
 
 #define HT_MATCHFINDER_MIN_MATCH_LEN	4
 /* Minimum value of max_len for ht_matchfinder_longest_match() */
@@ -216,7 +216,7 @@ ht_matchfinder_skip_bytes(struct ht_matchfinder * const mf,
 			  const u8 ** const in_base_p,
 			  const u8 *in_next,
 			  const u8 * const in_end,
-			  const u32 count,
+			  const u32 count, const u32 offset,
 			  u32 * const next_hash, struct ht_undo_entry **undo)
 {
 	s32 cur_pos = in_next - *in_base_p;
@@ -234,6 +234,17 @@ ht_matchfinder_skip_bytes(struct ht_matchfinder * const mf,
 	}
 
 	hash = *next_hash;
+	/* Within a short-period match, each four-byte key repeats every
+	 * offset bytes. Two final periods refill the buckets; keep the last
+	 * three positions too, since their keys extend past the match. */
+	if (!undo && offset <= 8 && remaining >= 16 &&
+	    remaining > 2 * offset + 3) {
+		u32 skip = remaining - (2 * offset + 3);
+		in_next += skip;
+		cur_pos += skip;
+		remaining -= skip;
+		hash = lz_hash(get_unaligned_le32(in_next), HT_MATCHFINDER_HASH_ORDER);
+	}
 	do {
 		ht_save_bucket(mf, hash, undo);
 		for (i = HT_MATCHFINDER_BUCKET_SIZE - 1; i > 0; i--)
