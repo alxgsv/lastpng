@@ -28,7 +28,6 @@ PRESETS = {
     "png-ng": ("1", "6", "9"),
     "rust-png": ("fastest", "fast", "balanced", "high"),
     "oxipng": tuple(map(str, range(7))),
-    "optipng": ("2", "7"),
     "zopflipng": ("default", "5"),
     "lastpng": ("1", "2", "3", "4", "5", "6"),
 }
@@ -187,21 +186,13 @@ def main():
             parser.error(f"unknown preset for selected encoders: {', '.join(sorted(unknown))}")
         encoders = {e: tuple(p for p in presets if p in requested)
                     for e, presets in encoders.items() if requested.intersection(presets)}
-    if "optipng" in encoders and args.workers > 4:
-        parser.error("OptiPNG has four isolated native instances; use at most four workers when selecting optipng")
     ffi.cdef("long long encode_native(const char *, const char *, const char *);")
     native = {e: ffi.dlopen(str(BIN / f"{e}.{LIB_EXT}")).encode_native
               for e in encoders if e in ("png-zlib", "png-ng", "zopflipng")}
     worker = threading.local()
-    if "optipng" in encoders:
-        # Each linked image owns a separate copy of OptiPNG's mutable C globals.
-        opt_instances = iter([ffi.dlopen(str(BIN / f"optipng-{i+1}.{LIB_EXT}")).encode_native
-                              for i in range(args.workers)])
     def init_worker():
         worker.scratch = bytearray()
         worker.dest = Path(tmp) / f"{threading.get_ident()}.png"
-        if "optipng" in encoders:
-            worker.optipng = next(opt_instances)
     rust_encoders = ("rust-png", "oxipng", "lastpng")
     ffi.cdef("""long long encode_png_bytes(const char *, const char *, const char *,
                 unsigned char **, size_t *, char *, size_t);
@@ -238,10 +229,9 @@ def main():
             length = size[0]
             owned = ffi.gc(output[0], lambda data: rust.free_png(data, length))
             return ns, ffi.buffer(owned, length)
-        fn = worker.optipng if encoder == "optipng" else native[encoder]
         dest = worker.dest
         try:
-            ns = fn(preset.encode(), source, os.fsencode(dest))
+            ns = native[encoder](preset.encode(), source, os.fsencode(dest))
             if ns < 0:
                 raise ValueError(f"{encoder} encoding failed")
             return ns, dest.read_bytes()
@@ -258,8 +248,8 @@ def main():
         "corpus-v1", os_version, platform.machine(), cpu,
         args.workers, default_repeats, "libpng 1.6.59 + zlib 1.4 / RGBA16",
         subprocess.check_output(["rustc","-V"], text=True).strip())
-    versions = ("1.6.59 + 1.4", "1.6.59 + 2.3.3", "0.18.1", "10.2.1", "7.9.1", "1.0.3", "0.1.0 (six-level presets v3)")
-    profiles = [(e, v, {"optipng":"file-to-file", "zopflipng":"png-memory-to-png"}.get(e,"pixels-to-png"))
+    versions = ("1.6.59 + 1.4", "1.6.59 + 2.3.3", "0.18.1", "10.2.1", "1.0.3", "0.1.0 (six-level presets v3)")
+    profiles = [(e, v, "png-memory-to-png" if e == "zopflipng" else "pixels-to-png")
                 for e,v in zip(PRESETS,versions) if e in encoders]
     images = [(r["path"],r["group"],r["size"],r["width"],r["height"],r["color_type"],r["depth"],r["adam7"]) for r in rows]
     try:

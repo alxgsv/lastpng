@@ -30,19 +30,6 @@ RUN for dep in zlib ng; do \
         g++ -O3 -std=c++17 -fPIC -shared native/png.cpp "${libs[@]}" -Wl,-Map,"$BUILD/bin/png-$dep.map" -o "$BUILD/bin/png-$dep.so"; \
         if [ "$dep" = zlib ]; then g++ -O3 -std=c++17 -fPIC -shared native/verify.cpp "${libs[@]}" -o "$BUILD/bin/libbenchverify.so"; fi; \
     done
-FROM base AS system-png
-RUN apt-get update && apt-get install -y --no-install-recommends libpng-dev zlib1g-dev && rm -rf /var/lib/apt/lists/*
-
-FROM system-png AS optipng
-RUN curl -fsSL https://downloads.sourceforge.net/project/optipng/OptiPNG/optipng-7.9.1/optipng-7.9.1.tar.gz | tar xz && \
-    cd optipng-7.9.1 && CFLAGS="-O2 -fPIC" ./configure --with-system-libpng --with-system-zlib && make -j4
-COPY native/opt.c native/
-RUN opt=/tmp/src/optipng-7.9.1 && \
-    gcc -O2 -fPIC -shared -Wl,-Bsymbolic -I"$opt/src/optipng" native/opt.c "$opt/src/optipng/"{optim,bitset,ioutil,ratio}.o \
-        "$opt/src/pngxtern/libpngxtern.a" "$opt/src/opngreduc/libopngreduc.a" \
-        "$opt/third_party/"{gifread/libgifread,minitiff/libminitiff,pnmio/libpnmio}.a \
-        -lpng -lz -lm -o "$BUILD/bin/optipng-1.so" && \
-    for slot in 2 3 4; do cp "$BUILD/bin/optipng-1.so" "$BUILD/bin/optipng-$slot.so"; done
 FROM base AS zopfli
 RUN curl -fsSL https://codeload.github.com/google/zopfli/tar.gz/refs/tags/zopfli-1.0.3 | tar xz && \
     cmake -S zopfli-zopfli-1.0.3 -B zopfli -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
@@ -52,14 +39,13 @@ COPY native/zopfli.cpp native/
 RUN g++ -O3 -std=c++17 -fPIC -shared native/zopfli.cpp -I/tmp/src/zopfli-zopfli-1.0.3/src/zopflipng \
     "$BUILD/zopfli/lib/libzopflipng.a" "$BUILD/zopfli/lib/libzopfli.a" -Wl,--exclude-libs,ALL -o "$BUILD/bin/zopflipng.so"
 
-FROM system-png AS bench
+FROM base AS bench
 WORKDIR /opt/bench
 RUN python3 -m pip install --no-cache-dir uv==0.13.3
 COPY pyproject.toml uv.lock ./
 ENV UV_LINK_MODE=copy
 RUN uv sync --locked --python /usr/bin/python3
 COPY --from=png /opt/bench/.build/bin/ .build/bin/
-COPY --from=optipng /opt/bench/.build/bin/ .build/bin/
 COPY --from=zopfli /opt/bench/.build/bin/ .build/bin/
 
 ENV LASTPNG_BENCH_BIN=/opt/bench/.build/bin \

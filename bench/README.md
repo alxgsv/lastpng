@@ -1,6 +1,6 @@
 # PNG encoder benchmark
 
-The benchmark runs LastPNG and six reference encoder configurations on macOS arm64 and Linux amd64. It uses existing PNGs from the sibling corpus directory. By default four Python worker threads call the encoder APIs through CFFI in the coordinator process. LastPNG, rust-png and oxipng share a Rust adapter library. OptiPNG uses mutable global state, so each worker gets its own linked instance. Each adapter measures its own work with a monotonic clock.
+The benchmark runs LastPNG and five reference encoder configurations on macOS arm64 and Linux amd64. It uses existing PNGs from the sibling corpus directory. By default four Python worker threads call the encoder APIs through CFFI in the coordinator process. LastPNG, rust-png and oxipng share a Rust adapter library. Each adapter measures its own work with a monotonic clock.
 
 ## Linux amd64 with Docker
 
@@ -11,7 +11,7 @@ git submodule update --init corpus
 make -C bench docker_build
 make -C bench docker_shell
 
-# Inside the shell, measure all seven encoders and save the database in bench/.
+# Inside the shell, measure all six encoders and save the database in bench/.
 python benchmark.py full-amd64.sqlite --workers 4
 ```
 
@@ -20,7 +20,7 @@ python benchmark.py full-amd64.sqlite --workers 4
 The recorded build used Apple M4 Pro, macOS 27.2.1, Rust 1.94.0, Apple command-line developer tools, and the Homebrew packages below. Cargo.lock pins the Rust dependencies. Run these commands from the repository root.
 
 ```sh
-brew install cmake libpng zlib zopfli uv
+brew install cmake zlib zopfli uv
 git submodule update --init corpus
 uv sync --project bench --locked
 bash bench/build.sh
@@ -47,9 +47,9 @@ To measure a subset, filter by pixel count or packed pixel bytes.
 uv run --project bench --locked bench/benchmark.py bench/subset-arm64.sqlite --encoder lastpng --min-pixels 4096 --raw-bytes-below 2000000 --workers 4
 ```
 
-OxiPNG supports up to ten workers across independent jobs. OptiPNG supports four. Send SIGTERM to let in-flight jobs finish before stopping. SQLite readers can inspect progress during the run.
+OxiPNG supports up to ten workers across independent jobs. Send SIGTERM to let in-flight jobs finish before stopping. SQLite readers can inspect progress during the run.
 
-The build directory contains absolute install names for the private dynamic libraries. Rebuild after moving the checkout. The build downloads the libpng 1.6.59, zlib-ng 2.3.3 and OptiPNG 7.9.1 releases if their source directories are absent.
+The build directory contains absolute install names for the private dynamic libraries. Rebuild after moving the checkout. The build downloads the libpng 1.6.59 and zlib-ng 2.3.3 releases if their source directories are absent.
 
 ## Measurement boundaries
 
@@ -60,10 +60,9 @@ The build directory contains absolute install names for the private dynamic libr
 | rust-png | fastest, fast, balanced, high | Native rows to PNG in memory through Encoder::new, write_header, write_image_data and Writer::finish in png 0.18.1. |
 | lastpng | 1 through 6 | Native rows to PNG in memory through lastpng::encode. Includes pixel representation checks and conversion, filtering, compression and PNG framing. Level 1 packs literal pairs and zero runs. Level 2 adds palette and transparency-key reduction and sampled adaptive row filters. Level 5 uses a greedy LZ filter estimate followed by effort 10. Level 6 scores filters against the effort-11 compressor state. |
 | oxipng | 0 through 6 | Native rows to PNG in memory, including palette conversion for the API, RawImage::new and create_optimized_png in OxiPNG 10.2.1. Hidden color optimization enabled, parallel feature disabled. |
-| optipng | 2, 7 | opng_optimize in 7.9.1, from input filepath to temporary output filepath. Includes file I/O and input decoding. Force enabled to produce a new IDAT. |
 | zopflipng | default, 5 | Original PNG in memory to PNG in memory through the C++ ZopfliPNGOptimize API in Homebrew zopfli 1.0.3. Default uses 15 and 5 iterations for small and large inputs respectively. Preset 5 sets both to 5. Lossy transparent enabled, lossy 8-bit disabled. |
 
-Input read and deinterlacing happen before timing for the raw adapters. They receive native packed rows and start with the source palette and transparency key where applicable. Process startup, Python and temporary file transport are outside those timers. File I/O inside OptiPNG is part of its measurement. Timing comparisons should use the same boundary.
+Input read and deinterlacing happen before timing for the raw adapters. They receive native packed rows and start with the source palette and transparency key where applicable. Process startup, Python and temporary file transport are outside those timers. Timing comparisons should use the same boundary.
 
 The Python coordinator loads one decoder library (libpng 1.6.59 + zlib 1.4) at startup. All worker threads call it in that same process for every encoder, preset and repeat. Each call decodes its output PNG from memory to unassociated RGBA16 using its own libpng read state. The native decoder timer includes state setup, output allocation and sample expansion. File reads, reference decoding and pixel comparison are outside the timer. Verification checks dimensions, every alpha value, and exact 16-bit color wherever alpha is nonzero. LastPNG, rust-png and OxiPNG pass their output buffer directly to verification and filter extraction. The other adapters use a temporary output path per worker.
 
