@@ -11,27 +11,6 @@ LastPNG is a Rust PNG encoder with six compression levels (1–6). Its benchmark
 | 5 | `Higher` | Try alternate filters on up to 64 KiB of scanlines and compress at effort 10. |
 | 6 | `MaxEffort` | Choose row filters with the embedded model and compress the complete sequence at effort 11. |
 
-The [level 4 follow-up](bench/research/README.md#level-4-follow-up-on-november-28-2026) records the filter and pixel representation changes behind the current level 4 results.
-
-## Reproduce the level 6 model
-
-From the repository root, initialize the PNG corpus and run the training recipe. It requires a Rust toolchain, a C compiler, Make and Python with NumPy. These commands use uv to select Python 3.12 and the pinned NumPy version.
-
-```sh
-git submodule update --init corpus
-uv run --python 3.12 --with-requirements training/requirements.txt make -C training reproduce
-```
-
-The recipe trains both networks from corpus pixels, writes the generated files under `training/work/`, compares the final 6,336 bytes with `models/higher.f32le`, then validates compression. Set `WORKERS=8` on the Make command to use eight workers for teacher labels. The byte comparison is the reproducibility check on arm64 macOS. Floating-point training can differ across platforms.
-
-| Stage | Source | What it learns |
-|---|---|---|
-| Teacher | [teacher/build.py](training/teacher/build.py) and [origins.csv](training/teacher/origins.csv) | At the recorded row positions, force each PNG filter and finish encoding the image. Train on the resulting byte costs, add entropy features, then distill the row policy and 32-row band preferences into a 62-input network. The C label generator implements the row-bounded parser used to obtain the original costs. |
-| Row examples | [prepare.py](training/prepare.py) and [split.csv](training/split.csv) | Run the teacher through the Rust scorer with the live dictionary. On 104 screenshots, label sampled rows by the smallest compressed 32-row band at effort 10. Another 106 images supply replay examples to retain the teacher’s preferences. |
-| Shipped model | [train.py](training/train.py) | Add two byte-pair features to the teacher, retain its 24 hidden units and fit for the selected 12 epochs. Write the weights in input-major order as little-endian float32. |
-
-To evaluate an existing checkpoint, run `make -C training validate WEIGHTS=/absolute/path/to/weights.f32le`. The default is the shipped checkpoint. The runner encodes 34 validation images and 62 test images at level 6, verifies decoded dimensions, alpha and visible samples, and compares each IDAT size with the recorded arm64 baseline. Neither set contributes training rows. The baseline totals are 2,473,698 and 6,275,241 bytes respectively.
-
 ## Full-corpus comparison
 
 Level 2 tries palette reduction on RGB and RGBA images and can encode transparency with a color key. It scores row filters on up to two 64-byte windows and uses the level 1 DEFLATE backend, with a fixed-Huffman encoder for streams up to 512 bytes. Levels 3 and 4 use compressed filter probes, exact adaptive scoring, and final libdeflate efforts 5 and 8 respectively. Level 4 compares the selected filters with all-None on up to 16 KiB of scanlines. Levels 4–6 can reorder an input 8-bit indexed palette and change RGB beneath zero alpha in RGBA8 images. Levels 5 and 6 also consider reordering palettes generated during truecolor conversion. Alpha and visible color samples are preserved.
@@ -58,7 +37,7 @@ Snapshot from November 29, 2026, on an Apple M4 Pro, using four workers for Last
 | OxiPNG | 3 | 1383.97 | 760.05 | Yes |
 | OxiPNG | 4 | 1904.69 | 757.46 | Yes |
 
-The frontier includes all six LastPNG levels and OxiPNG levels 1–4. LastPNG 4 is faster and smaller than OxiPNG 0 in aggregate. The shortlist omits png-ng 1 and png-zlib 1, 6 and 9. The [OxiPNG preset analysis](bench/research/README.md#oxipng-compression-presets) examines the contributions of filter selection, pixel representation and DEFLATE effort.
+The frontier includes all six LastPNG levels and OxiPNG levels 1–4. LastPNG 4 is faster and smaller than OxiPNG 0 in aggregate. The shortlist omits png-ng 1 and png-zlib 1, 6 and 9.
 
 ## LastPNG against its closest competitors
 
@@ -78,3 +57,5 @@ For each LastPNG level, the table selects the closest reference by total encodin
 | 6 | OxiPNG 1 | Size | 654.23 / 385.89 | 768.54 / 771.33 | 401 |
 
 [Benchmark commands and timing boundaries](bench/README.md) · [Measurement database](bench/full-arm64.sqlite)
+
+The level 6 model ships with the library. See the [training guide](training/README.md) to rebuild or validate its weights.

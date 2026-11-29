@@ -1,0 +1,18 @@
+[package]
+name = "lastpng-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+# Keep the Mach-O string table loadable by the local macOS dynamic loader.
+[profile.release.package.lastpng-bench]
+strip = "none"
+
+[dependencies]
+libdeflater = "=1.26.1"
+lastpng = { path = ".." }
+png = "=0.18.1"
+oxipng = { version = "=10.2.1", default-features = false }

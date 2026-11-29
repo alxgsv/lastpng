@@ -1,0 +1,311 @@
+use std::{
+    error::Error,
+    ffi::{CStr, OsStr, c_char},
+    fs,
+    io::Cursor,
+    os::unix::ffi::OsStrExt,
+    path::Path,
+    time::Instant,
+};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+// Preserve the wire representation of tRNS, including 16-bit keys for low-depth inputs.
+fn chunk<'a>(mut png: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
+    png = png.get(8..)?;
+    while png.len() >= 12 {
+        let n = u32::from_be_bytes(png[..4].try_into().ok()?) as usize;
+        let data = png.get(8..8 + n)?;
+        if &png[4..8] == name {
+            return Some(data);
+        }
+        png = png.get(n + 12..)?;
+    }
+    None
+}
+
+pub struct Prepared {
+    frame: png::OutputInfo,
+    raw: Vec<u8>,
+    palette: Option<Vec<u8>>,
+    trns: Option<Vec<u8>>,
+}
+
+fn prepare(source: &Path) -> Result<Prepared> {
+    let input = fs::read(source)?;
+    let mut decoder = png::Decoder::new(Cursor::new(&input));
+    decoder.set_limits(png::Limits { bytes: 512 << 20 });
+    let mut reader = decoder.read_info()?;
+    let mut raw = vec![0; reader.output_buffer_size().ok_or("invalid dimensions")?];
+    let frame = reader.next_frame(&mut raw)?;
+    raw.truncate(frame.buffer_size());
+    Ok(Prepared {
+        frame,
+        raw,
+        palette: chunk(&input, b"PLTE").map(<[u8]>::to_vec),
+        trns: chunk(&input, b"tRNS").map(<[u8]>::to_vec),
+    })
+}
+
+fn encode(encoder: &str, preset: &str, image: &mut Prepared) -> Result<(i64, Vec<u8>)> {
+    let frame = &image.frame;
+    let raw = &image.raw;
+    let (w, h) = (frame.width, frame.height);
+    let palette = image.palette.as_deref();
+    let trns = image.trns.as_deref();
+    let output;
+    let elapsed;
+    match encoder {
+        "lastpng" => {
+            let level = match preset {
+                "1" => lastpng::Level::Fastest,
+                "2" => lastpng::Level::Fast,
+                "3" => lastpng::Level::Balanced,
+                "4" => lastpng::Level::High,
+                "5" => lastpng::Level::Higher,
+                "6" => lastpng::Level::MaxEffort,
+                _ => return Err("unknown LastPNG level".into()),
+            };
+            let start = Instant::now();
+            output = lastpng::encode(
+                &lastpng::Image {
+                    width: w,
+                    height: h,
+                    color: frame.color_type,
+                    depth: frame.bit_depth,
+                    pixels: raw,
+                    palette,
+                    transparency: trns,
+                },
+                level,
+            )?;
+            elapsed = start.elapsed();
+        }
+        "rust-png" => {
+            let preset = match preset {
+                "fastest" => png::Compression::Fastest,
+                "fast" => png::Compression::Fast,
+                "balanced" => png::Compression::Balanced,
+                "high" => png::Compression::High,
+                _ => return Err("unknown png preset".into()),
+            };
+            let start = Instant::now();
+            let mut buf = Vec::new();
+            let mut enc = png::Encoder::new(&mut buf, w, h);
+            enc.set_color(frame.color_type);
+            enc.set_depth(frame.bit_depth);
+            enc.set_compression(preset);
+            if let Some(p) = palette {
+                enc.set_palette(p);
+            }
+            if let Some(t) = trns {
+                enc.set_trns(t);
+            }
+            let mut writer = enc.write_header()?;
+            writer.write_image_data(raw)?;
+            writer.finish()?;
+            elapsed = start.elapsed();
+            output = buf;
+        }
+        "oxipng" => {
+            let mut opts = oxipng::Options::from_preset(preset.parse()?);
+            opts.optimize_alpha = true;
+            let depth = oxipng::BitDepth::try_from(frame.bit_depth as u8)?;
+            let start = Instant::now();
+            let key = |bytes: &[u8], at| u16::from_be_bytes([bytes[at], bytes[at + 1]]);
+            let color = match frame.color_type {
+                png::ColorType::Grayscale => oxipng::ColorType::Grayscale {
+                    transparent_shade: trns.map(|t| key(t, 0)),
+                },
+                png::ColorType::Rgb => oxipng::ColorType::RGB {
+                    transparent_color: trns
+                        .map(|t| oxipng::RGB16::new(key(t, 0), key(t, 2), key(t, 4))),
+                },
+                png::ColorType::Indexed => oxipng::ColorType::Indexed {
+                    palette: palette
+                        .ok_or("missing palette")?
+                        .chunks_exact(3)
+                        .enumerate()
+                        .map(|(i, p)| {
+                            oxipng::RGBA8::new(
+                                p[0],
+                                p[1],
+                                p[2],
+                                trns.and_then(|t| t.get(i)).copied().unwrap_or(255),
+                            )
+                        })
+                        .collect(),
+                },
+                png::ColorType::GrayscaleAlpha => oxipng::ColorType::GrayscaleAlpha,
+                png::ColorType::Rgba => oxipng::ColorType::RGBA,
+            };
+            output = oxipng::RawImage::new(w, h, color, depth, std::mem::take(&mut image.raw))?
+                .create_optimized_png(&opts)?;
+            elapsed = start.elapsed();
+        }
+        _ => return Err("unknown encoder".into()),
+    }
+    Ok((elapsed.as_nanos().try_into()?, output))
+}
+
+// All public C calls that can fail use the same error convention.
+unsafe fn ffi_result(
+    error: *mut u8,
+    error_len: usize,
+    operation: impl FnOnce() -> Result<i64>,
+) -> i64 {
+    let message = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation)) {
+        Ok(Ok(value)) => return value,
+        Ok(Err(err)) => err.to_string(),
+        Err(_) => String::from("Rust PNG adapter panicked"),
+    };
+    let buffer = unsafe { std::slice::from_raw_parts_mut(error, error_len) };
+    let n = message.len().min(buffer.len() - 1);
+    buffer[..n].copy_from_slice(&message.as_bytes()[..n]);
+    buffer[n] = 0;
+    -1
+}
+
+unsafe fn read_source(source: *const c_char) -> Result<Prepared> {
+    prepare(Path::new(OsStr::from_bytes(
+        unsafe { CStr::from_ptr(source) }.to_bytes(),
+    )))
+}
+
+// Safety for the exports below: C strings must be terminated, output slots
+// writable, and the error buffer nonempty. Handles belong to one worker.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn encode_png(
+    encoder: *const c_char,
+    preset: *const c_char,
+    source: *const c_char,
+    dest: *const c_char,
+    error: *mut u8,
+    error_len: usize,
+) -> i64 {
+    unsafe {
+        ffi_result(error, error_len, || {
+            let (ns, bytes) = encode(
+                CStr::from_ptr(encoder).to_str()?,
+                CStr::from_ptr(preset).to_str()?,
+                &mut read_source(source)?,
+            )?;
+            fs::write(
+                Path::new(OsStr::from_bytes(CStr::from_ptr(dest).to_bytes())),
+                bytes,
+            )?;
+            Ok(ns)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn prepare_png(
+    source: *const c_char,
+    result: *mut *mut Prepared,
+    error: *mut u8,
+    error_len: usize,
+) -> i64 {
+    unsafe {
+        ffi_result(error, error_len, || {
+            *result = Box::into_raw(Box::new(read_source(source)?));
+            Ok(0)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn free_source(source: *mut Prepared) {
+    unsafe { drop(Box::from_raw(source)) }
+}
+
+unsafe fn encode_buffer(
+    encoder: *const c_char,
+    preset: *const c_char,
+    source: &mut Prepared,
+    data: *mut *mut u8,
+    size: *mut usize,
+) -> Result<i64> {
+    let (ns, bytes) = unsafe {
+        encode(
+            CStr::from_ptr(encoder).to_str()?,
+            CStr::from_ptr(preset).to_str()?,
+            source,
+        )?
+    };
+    let bytes = bytes.into_boxed_slice();
+    unsafe {
+        *size = bytes.len();
+        *data = Box::into_raw(bytes) as *mut u8;
+    }
+    Ok(ns)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn encode_prepared_png(
+    encoder: *const c_char,
+    preset: *const c_char,
+    source: *mut Prepared,
+    data: *mut *mut u8,
+    size: *mut usize,
+    error: *mut u8,
+    error_len: usize,
+) -> i64 {
+    unsafe {
+        ffi_result(error, error_len, || {
+            if CStr::from_ptr(encoder).to_bytes() == b"oxipng" {
+                return Err("OxiPNG requires an owned pixel buffer".into());
+            }
+            encode_buffer(encoder, preset, &mut *source, data, size)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn encode_png_bytes(
+    encoder: *const c_char,
+    preset: *const c_char,
+    source: *const c_char,
+    data: *mut *mut u8,
+    size: *mut usize,
+    error: *mut u8,
+    error_len: usize,
+) -> i64 {
+    unsafe {
+        ffi_result(error, error_len, || {
+            encode_buffer(encoder, preset, &mut read_source(source)?, data, size)
+        })
+    }
+}
+
+/// # Safety
+/// Pass the pointer and size from a successful memory encode exactly once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn free_png(data: *mut u8, size: usize) {
+    unsafe {
+        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+            data, size,
+        )))
+    }
+}
+
+// The destination has the exact filtered byte count implied by IHDR and Adam7.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn inflate_idat(
+    src: *const u8,
+    size: usize,
+    dst: *mut u8,
+    len: usize,
+) -> bool {
+    thread_local! {
+        static DECODER: std::cell::RefCell<libdeflater::Decompressor> = std::cell::RefCell::new(libdeflater::Decompressor::new());
+    }
+    unsafe {
+        DECODER.with_borrow_mut(|d| {
+            d.zlib_decompress(
+                std::slice::from_raw_parts(src, size),
+                std::slice::from_raw_parts_mut(dst, len),
+            ) == Ok(len)
+        })
+    }
+}
