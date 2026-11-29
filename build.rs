@@ -1,11 +1,14 @@
 fn main() {
-    println!("cargo:rerun-if-changed=native/row_deflate.c");
-    println!("cargo:rerun-if-changed=vendor/libdeflate");
+    let root = std::path::Path::new(file!()).parent().unwrap();
+    let native = root.join("native/row_deflate.c");
+    let vendor = root.join("vendor/libdeflate");
+    println!("cargo:rerun-if-changed={}", native.display());
+    println!("cargo:rerun-if-changed={}", vendor.display());
     cc::Build::new()
-        .file("native/row_deflate.c")
-        .file("vendor/libdeflate/lib/adler32.c")
-        .file("vendor/libdeflate/lib/arm/cpu_features.c")
-        .file("vendor/libdeflate/lib/x86/cpu_features.c")
+        .file(native)
+        .file(vendor.join("lib/adler32.c"))
+        .file(vendor.join("lib/arm/cpu_features.c"))
+        .file(vendor.join("lib/x86/cpu_features.c"))
         .define("libdeflate_adler32", "lastpng_adler32")
         .define("libdeflate_arm_cpu_features", "lastpng_arm_cpu_features")
         .define(

@@ -40,7 +40,7 @@ impl Drop for FilterProbe {
     }
 }
 
-pub(super) fn compress(
+pub(crate) fn compress(
     filtered: &[u8],
     row_bytes: usize,
     effort: i32,

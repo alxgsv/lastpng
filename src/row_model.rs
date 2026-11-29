@@ -289,13 +289,13 @@ impl Drop for Dictionary {
 }
 
 #[derive(Clone, Default)]
-struct RowFeatures {
+pub(crate) struct RowFeatures {
     sample: [[f32; 4]; 5],
     gap: [[f32; 3]; 5],
-    vote: [usize; 3],
+    pub(crate) vote: [usize; 3],
 }
 
-struct Counts {
+pub(crate) struct Counts {
     pairs: Vec<u32>,
     touched: Vec<u16>,
 }
@@ -309,7 +309,14 @@ fn count_log(n: u32) -> i64 {
 }
 
 impl Counts {
-    fn describe(&mut self, planes: &[u8], stride: usize) -> RowFeatures {
+    pub(crate) fn new(bytes: usize) -> Self {
+        Self {
+            pairs: vec![0; 65536],
+            touched: Vec::with_capacity(bytes.min(65536)),
+        }
+    }
+
+    pub(crate) fn describe(&mut self, planes: &[u8], stride: usize) -> RowFeatures {
         let bytes = stride - 1;
         let width = bytes.min(12);
         let mut features = RowFeatures::default();
@@ -393,8 +400,8 @@ impl Counts {
     }
 }
 
-fn add_inputs(hidden: &mut [f32; 24], start: usize, values: &[f32]) {
-    for (&value, weights) in values.iter().zip(WEIGHTS[start * 24..].chunks_exact(24)) {
+fn add_inputs(weights: &[f32; 1584], hidden: &mut [f32; 24], start: usize, values: &[f32]) {
+    for (&value, weights) in values.iter().zip(weights[start * 24..].chunks_exact(24)) {
         if value == 0.0 {
             continue;
         }
@@ -417,11 +424,55 @@ fn accumulate(value: f32, weight: f32, sum: f32) -> f32 {
     }
 }
 
+pub(crate) trait Scorer {
+    /// Cache the row's common inputs, then score each of its five candidate filters.
+    fn row(&mut self, y: usize, colors: &[f32; 5]) -> impl FnMut(usize, &[f32; 62]) -> f32;
+}
+
+pub(crate) struct Network<'a> {
+    weights: &'a [f32; 1584],
+    header_hidden: [f32; 24],
+    pair_margins: [f32; 2],
+}
+
+impl<'a> Network<'a> {
+    pub(crate) fn new(
+        weights: &'a [f32; 1584],
+        header: &[f32; 18],
+        pair_margins: [f32; 2],
+    ) -> Self {
+        let mut header_hidden = weights[64 * 24..65 * 24].try_into().unwrap();
+        add_inputs(weights, &mut header_hidden, 0, header);
+        Self {
+            weights,
+            header_hidden,
+            pair_margins,
+        }
+    }
+}
+
+impl Scorer for Network<'_> {
+    fn row(&mut self, _: usize, colors: &[f32; 5]) -> impl FnMut(usize, &[f32; 62]) -> f32 {
+        let mut row_hidden = self.header_hidden;
+        add_inputs(self.weights, &mut row_hidden, 18, colors);
+        move |f, x| {
+            let mut hidden = row_hidden;
+            add_inputs(self.weights, &mut hidden, 23, &x[23..]);
+            if f == 0 {
+                add_inputs(self.weights, &mut hidden, 62, &self.pair_margins);
+            }
+            let mut score = x[23];
+            for (unit, &weight) in hidden.into_iter().zip(&self.weights[65 * 24..]) {
+                score = accumulate(unit.max(0.0), weight, score);
+            }
+            score
+        }
+    }
+}
+
 struct RowModel {
     rows: Vec<RowFeatures>,
     votes: [[usize; 3]; 5],
-    header_hidden: [f32; 24],
-    pair_margins: [f32; 2],
     last: usize,
     run: usize,
 }
@@ -432,7 +483,7 @@ impl RowModel {
         y: usize,
         stride: usize,
         bpp: usize,
-        colors: &[f32; 5],
+        mut score: impl FnMut(usize, &[f32; 62]) -> f32,
         matches: [[u8; 3]; 5],
         occupancy: [f32; 2],
     ) -> usize {
@@ -446,8 +497,6 @@ impl RowModel {
                 nearby_votes[f][j] += 1;
             }
         }
-        let mut row_hidden = self.header_hidden;
-        add_inputs(&mut row_hidden, 18, colors);
         let mut best = f32::INFINITY;
         let mut winner = 0;
         for f in 0..5 {
@@ -475,15 +524,7 @@ impl RowModel {
                 x[56 + j] = f32::from(nearby_votes[f][j]) / nearby.len() as f32;
                 x[59 + j] = self.votes[f][j] as f32 / height as f32;
             }
-            let mut hidden = row_hidden;
-            add_inputs(&mut hidden, 23, &x[23..]);
-            if f == 0 {
-                add_inputs(&mut hidden, 62, &self.pair_margins);
-            }
-            let mut score = x[23];
-            for (unit, &weight) in hidden.into_iter().zip(&WEIGHTS[65 * 24..]) {
-                score = accumulate(unit.max(0.0), weight, score);
-            }
+            let score = score(f, &x);
             if score < best {
                 best = score;
                 winner = f;
@@ -528,6 +569,26 @@ pub(super) fn compress(
     bytes: usize,
     bpp: usize,
 ) -> Option<Vec<u8>> {
+    if fixed_filter(image) {
+        return None;
+    }
+    compress_with(image, source, bytes, bpp, |header, pairs| {
+        Network::new(&WEIGHTS, header, pairs)
+    })
+}
+
+pub(crate) fn fixed_filter(image: &Image<'_>) -> bool {
+    image.color == ColorType::Indexed
+        && matches!(image.depth, crate::BitDepth::Two | crate::BitDepth::Four)
+}
+
+pub(crate) fn compress_with<S: Scorer>(
+    image: &Image<'_>,
+    source: &Image<'_>,
+    bytes: usize,
+    bpp: usize,
+    scorer: impl FnOnce(&[f32; 18], [f32; 2]) -> S,
+) -> Option<Vec<u8>> {
     let height = image.height as usize;
     let size = image.pixels.len().checked_add(height)?;
     if size > i32::MAX as usize {
@@ -535,30 +596,26 @@ pub(super) fn compress(
     }
     let dict = Dictionary(NonNull::new(unsafe { lastpng_model_dict_new(bytes) })?);
     let (header, colors) = color_features(image, bytes)?;
+    let pairs = if image.depth == crate::BitDepth::Eight
+        && matches!(image.color, ColorType::Rgb | ColorType::Rgba)
+    {
+        pair_margins(source, bpp)
+    } else {
+        [0.0; 2]
+    };
+    let mut scorer = scorer(&header, pairs);
     let mut model = RowModel {
         rows: Vec::new(),
         votes: [[0; 3]; 5],
-        header_hidden: WEIGHTS[64 * 24..65 * 24].try_into().unwrap(),
-        pair_margins: if image.depth == crate::BitDepth::Eight
-            && matches!(image.color, ColorType::Rgb | ColorType::Rgba)
-        {
-            pair_margins(source, bpp)
-        } else {
-            [0.0; 2]
-        },
         last: 0,
         run: 0,
     };
-    add_inputs(&mut model.header_hidden, 0, &header);
     model.rows.try_reserve_exact(height).ok()?;
     let stride = bytes + 1;
     let mut planes = vec![0; 5 * stride];
     let mut previous = vec![0; bytes];
     let mut above = previous.as_slice();
-    let mut counts = Counts {
-        pairs: vec![0; 65536],
-        touched: Vec::with_capacity(bytes.min(65536)),
-    };
+    let mut counts = Counts::new(bytes);
     let mut previous_repeated = false;
     for raw in image.pixels.chunks_exact(bytes) {
         let repeated = raw == above;
@@ -638,7 +695,14 @@ pub(super) fn compress(
                 occupancy.as_mut_ptr(),
             );
         }
-        let f = model.choose(y, stride, bpp, &colors[y], matches, occupancy);
+        let f = model.choose(
+            y,
+            stride,
+            bpp,
+            scorer.row(y, &colors[y]),
+            matches,
+            occupancy,
+        );
         let winner = &mut planes[f * stride..(f + 1) * stride];
         if sparse {
             crate::filter_span(raw, above, bpp, f as u8, 0, &mut winner[1..]);

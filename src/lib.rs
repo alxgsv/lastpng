@@ -3,8 +3,8 @@ pub use png::{BitDepth, ColorType};
 use std::error::Error;
 pub mod deflate;
 mod palette;
-mod row_deflate;
-mod row_model;
+pub(crate) mod row_deflate;
+pub(crate) mod row_model;
 mod tiny;
 mod ultrafast;
 
@@ -106,7 +106,7 @@ fn filter_transparent_rgb(pixels: &[u8], stride: usize, filtered: &mut [u8]) {
     }
 }
 
-fn paeth(a: u8, b: u8, c: u8) -> u8 {
+pub(crate) fn paeth(a: u8, b: u8, c: u8) -> u8 {
     let da = (b as i16 - c as i16).abs();
     let db = (a as i16 - c as i16).abs();
     let dc = (a as i16 + b as i16 - 2 * c as i16).abs();
@@ -153,7 +153,14 @@ fn fixed_rows<'a>(
 }
 
 // Filter a complete row or just the span sampled by the row model.
-fn filter_span(raw: &[u8], above: &[u8], bpp: usize, filter: u8, start: usize, dst: &mut [u8]) {
+pub(crate) fn filter_span(
+    raw: &[u8],
+    above: &[u8],
+    bpp: usize,
+    filter: u8,
+    start: usize,
+    dst: &mut [u8],
+) {
     let end = start + dst.len();
     let first = bpp.clamp(start, end);
     let prefix = first - start;
@@ -750,6 +757,14 @@ mod tests {
 }
 
 pub fn encode(image: &Image<'_>, level: Level) -> Result<Vec<u8>, Box<dyn Error>> {
+    encode_with_model(image, level, row_model::compress)
+}
+
+pub(crate) fn encode_with_model(
+    image: &Image<'_>,
+    level: Level,
+    model: impl FnOnce(&Image<'_>, &Image<'_>, usize, usize) -> Option<Vec<u8>>,
+) -> Result<Vec<u8>, Box<dyn Error>> {
     if image.width > i32::MAX as u32 || image.height > i32::MAX as u32 {
         return Err("PNG dimensions exceed the format limit".into());
     }
@@ -874,10 +889,9 @@ pub fn encode(image: &Image<'_>, level: Level) -> Result<Vec<u8>, Box<dyn Error>
     if let Some(t) = image.transparency {
         enc.set_trns(t);
     }
-    let use_none =
-        image.color == ColorType::Indexed && matches!(image.depth, BitDepth::Two | BitDepth::Four);
-    let predicted = if matches!(level, Level::MaxEffort) && !use_none {
-        row_model::compress(&image, source, stride, bpp)
+    let use_none = row_model::fixed_filter(&image);
+    let predicted = if matches!(level, Level::MaxEffort) {
+        model(&image, source, stride, bpp)
     } else {
         None
     };

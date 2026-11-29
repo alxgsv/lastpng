@@ -1,0 +1,18 @@
+[package]
+name = "lastpng-training"
+version = "0.1.0"
+edition = "2024"
+publish = false
+build = "../build.rs"
+
+[[bin]]
+name = "row-model"
+path = "encode.rs"
+test = false
+
+[dependencies]
+adler2 = "=2.0.1"
+png = "=0.18.1"
+
+[build-dependencies]
+cc = "1"
