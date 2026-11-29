@@ -69,11 +69,11 @@ For each LastPNG level, we compare the closest presets by total time and by tota
 
 ## Pillow plugin
 
-Install from the checkout with `python -m pip install ./python` (requires Rust), or install a platform wheel with LastPNG bundled. Import `lastpng_pillow` to register the `LASTPNG` save format.
+Install from the checkout with `python -m pip install ./python` (requires Rust), or install a platform wheel with LastPNG bundled. Import `LastPNGImagePlugin` to register the `LASTPNG` save format.
 
 ```python
 from PIL import Image
-import lastpng_pillow
+import LastPNGImagePlugin
 
 with Image.open("input.png") as image:
     image.save("output.png", format="LASTPNG", level=3)

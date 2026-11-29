@@ -35,7 +35,7 @@ class LastPngBuild(BuildHookInterface):
         """)
         self.generated = TemporaryDirectory()
         bindings = Path(self.generated.name) / "_abi.py"
-        ffi.set_source("lastpng_pillow._abi", None)
+        ffi.set_source("_lastpng._abi", None)
         ffi.emit_python_code(str(bindings))
 
         artifacts = subprocess.check_output(
@@ -54,8 +54,8 @@ class LastPngBuild(BuildHookInterface):
             plat = f"macosx_{major}_{minor}_{platform.machine()}"
         build_data["pure_python"] = False
         build_data["tag"] = f"py3-none-{plat}"
-        build_data["force_include"][str(bindings)] = "lastpng_pillow/_abi.py"
-        build_data["force_include"][str(library)] = f"lastpng_pillow/{library.name}"
+        build_data["force_include"][str(bindings)] = "_lastpng/_abi.py"
+        build_data["force_include"][str(library)] = f"_lastpng/{library.name}"
 
     def finalize(self, version, build_data, artifact_path):
         self.generated.cleanup()

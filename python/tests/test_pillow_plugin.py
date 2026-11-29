@@ -5,7 +5,7 @@ import PIL
 import pytest
 from PIL import Image, PngImagePlugin
 
-import lastpng_pillow  # noqa: F401 -- registers LASTPNG
+import LastPNGImagePlugin  # noqa: F401 -- registers LASTPNG
 
 
 def encode(image, **options):

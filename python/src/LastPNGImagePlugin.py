@@ -1,3 +1,5 @@
+"""Import to register the single-image LASTPNG save format with Pillow."""
+
 import ctypes
 import struct
 import sys
@@ -8,7 +10,8 @@ from pathlib import Path
 import PIL
 from PIL import Image, PngImagePlugin
 
-from ._abi import ffi
+from _lastpng import _abi
+from _lastpng._abi import ffi
 
 
 # Audited prefixes from src/libImaging/Imaging.h up to and including image.
@@ -21,7 +24,7 @@ _LAYOUTS = {
 @lru_cache(maxsize=1)
 def _library():
     name = {"darwin": "liblastpng.dylib", "win32": "lastpng.dll"}.get(sys.platform, "liblastpng.so")
-    return ffi.dlopen(str(Path(__file__).with_name(name)))
+    return ffi.dlopen(str(Path(_abi.__file__).with_name(name)))
 
 
 def _metadata(im, icc):
@@ -153,3 +156,6 @@ def save(im, fp, filename):
             fp.flush()
     finally:
         lib.lastpng_encoder_free(handle[0])
+
+
+Image.register_save("LASTPNG", save)

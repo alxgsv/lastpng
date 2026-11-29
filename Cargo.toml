@@ -3,7 +3,9 @@ name = "lastpng"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-publish = false
+description = "A vibe-coded, blazingly fast PNG compressor"
+repository = "https://github.com/homm/lastpng"
+publish = ["crates-io"]
 include = [
     "/src/",
     "/native/",
