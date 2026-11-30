@@ -1,4 +1,4 @@
-"""Benchmark PNG encoders on the corpus manifest."""
+"""Benchmark image encoders on the PNG corpus manifest."""
 import argparse
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import fcntl
@@ -31,7 +31,10 @@ PRESETS = {
     "oxipng": tuple(map(str, range(7))),
     "zopflipng": ("default", "5"),
     "lastpng": ("1", "2", "3", "4", "5", "6"),
+    "imagezero": ("default",),
+    "webp": tuple(map(str, range(10))),
 }
+NON_PNG = ("imagezero", "webp")
 
 SERIES_KEY = ("corpus", "os", "arch", "encoder", "preset")
 SERIES_SETTINGS = ("cpu", "workers", "repeats", "repeat_max_mb", "version", "boundary")
@@ -46,6 +49,10 @@ MEASUREMENTS_SCHEMA = """CREATE TABLE measurements(
     attempts INTEGER, status TEXT, error TEXT, encode_ns INTEGER,
     png_bytes INTEGER, idat_bytes INTEGER, color INTEGER, depth INTEGER, adam7 INTEGER,
     filters_zcompressed BLOB, PRIMARY KEY(path,series_id))"""
+
+
+class UnsupportedInput(ValueError):
+    pass
 
 
 def read_series(db):
@@ -145,6 +152,25 @@ def migrate_series(db):
         db.execute("DROP TABLE profiles")
 
 
+def pending_series(db, saved, selected, paths):
+    pending = []
+    complete_keys = set()
+    for row in selected:
+        existing = saved.get(tuple(row[k] for k in SERIES_KEY))
+        complete = set()
+        if existing:
+            if "id" in existing:
+                condition, parameters = "series_id=?", (existing["id"],)
+            else:
+                condition, parameters = "encoder=? AND preset=?", (row["encoder"], row["preset"])
+            complete = {path for path, in db.execute(
+                f"SELECT path FROM measurements WHERE {condition} AND status IN ('ok','unsupported')", parameters)}
+        complete_keys.update((path, row["encoder"], row["preset"]) for path in complete)
+        if not paths.issubset(complete):
+            pending.append(row)
+    return pending, complete_keys
+
+
 def prepare_series(db, selected, overwrite):
     saved = read_series(db)
     if not overwrite:
@@ -230,7 +256,7 @@ def structure(data, inflate=None):
     return len(data), len(idat), color, depth, adam7, filters
 
 
-def run_one(job, verify_png, encode_png, stopped):
+def run_one(job, verify_output, encode_image, stopped):
     path, encoder, preset, attempts = job
     source = os.fsencode(CORPUS / path)
     best = None
@@ -239,11 +265,13 @@ def run_one(job, verify_png, encode_png, stopped):
         if stopped():
             return None
         try:
-            encode_ns, data = encode_png(encoder, preset, source)
-            if verify_png(source, data) < 0:
-                raise ValueError("PNG decode or pixel verification failed")
+            encode_ns, data = encode_image(encoder, preset, source)
+            if verify_output(encoder, source, data) < 0:
+                raise ValueError("image decode or pixel verification failed")
             if best is None or encode_ns < best[0]:
                 best = (encode_ns, data)
+        except UnsupportedInput as exc:
+            return (*job[:3], 0, "unsupported", str(exc), *([None] * 7))
         except (ValueError, OSError, zlib.error, struct.error) as exc:
             error = str(exc)
     if best is not None:
@@ -323,7 +351,9 @@ def main():
                 long long verify_reference(const void *, const unsigned char *, size_t);""")
     rust_path = Path(os.environ.get("CARGO_TARGET_DIR", HERE / "target")) / f"release/liblastpng_bench.{LIB_EXT}"
     rust = ffi.dlopen(str(rust_path))
-    def verify_png(source, data):
+    def verify_output(encoder, source, data):
+        if encoder in NON_PNG:
+            return native[encoder].verify_native(source, ffi.from_buffer(data), len(data))
         if worker.shared:
             if worker.reference == ffi.NULL:
                 worker.reference = rust.prepare_reference(source)
@@ -340,7 +370,7 @@ def main():
         parser.error("--repeat-max-mb must be nonnegative")
     repeat_max_mb = args.repeat_max_mb
     rows = [json.loads(line) for line in (CORPUS / "manifest.jsonl").read_text().splitlines()]
-    encoders = {e: PRESETS[e] for e in (args.encoder or PRESETS)}
+    encoders = {e: PRESETS[e] for e in (args.encoder or [e for e in PRESETS if e not in NON_PNG])}
     if args.preset:
         requested = set(args.preset)
         unknown = requested.difference(*encoders.values())
@@ -350,9 +380,10 @@ def main():
                     for e, presets in encoders.items() if requested.intersection(presets)}
     ffi.cdef("""long long encode_native(const char *, const char *,
                 const unsigned char **, size_t *, void **);
-                void free_native(void *);""")
+                void free_native(void *);
+                long long verify_native(const char *, const unsigned char *, size_t);""")
     native = {e: ffi.dlopen(str(BIN / f"{e}.{LIB_EXT}"))
-              for e in encoders if e in ("png-zlib", "png-ng", "zopflipng")}
+              for e in encoders if e in ("png-zlib", "png-ng", "zopflipng", *NON_PNG)}
     ffi.cdef("const char *encoder_version(const char *);")
     worker = threading.local()
     rust_encoders = ("rust-png", "oxipng", "lastpng")
@@ -370,7 +401,7 @@ def main():
         if not rust.inflate_idat(ffi.from_buffer(idat), len(idat), ffi.from_buffer(raw), length):
             raise ValueError("invalid IDAT stream or inflated length")
         return raw
-    def encode_png(encoder, preset, source):
+    def encode_image(encoder, preset, source):
         if encoder in rust_encoders:
             error = ffi.new("char[1501]")
             output = ffi.new("unsigned char **")
@@ -394,6 +425,10 @@ def main():
         owner = ffi.new("void **")
         library = native[encoder]
         ns = library.encode_native(preset.encode(), source, output, size, owner)
+        if encoder == "imagezero" and ns == -2:
+            raise UnsupportedInput("ImageZero requires RGB/RGBA input with opaque RGB8-equivalent pixels and dimensions up to 16384")
+        if encoder == "webp" and ns == -2:
+            raise UnsupportedInput("WebP requires RGBA8-equivalent pixels and dimensions up to 16383")
         if ns < 0:
             raise ValueError(f"{encoder} encoding failed")
         handle = owner[0]
@@ -408,7 +443,9 @@ def main():
                        workers=args.workers, repeats=default_repeats, repeat_max_mb=repeat_max_mb,
                        rustc=subprocess.check_output(["rustc","-V"], text=True).strip())
     profiles = [(e, ffi.string((native[e] if e in native else rust).encoder_version(e.encode())).decode(),
-                 "png-memory-to-png" if e == "zopflipng" else "pixels-to-png") for e in encoders]
+                 {"zopflipng": "png-memory-to-png", "imagezero": "pixels-to-iz",
+                  "webp": "pixels-to-webp"}.get(e, "pixels-to-png"))
+                for e in encoders]
     selected = [dict(environment, encoder=e, preset=p, version=v, boundary=b)
                 for e,v,b in profiles for p in encoders[e]]
     images = [(environment["corpus"],r["path"],r["group"],r["size"],r["width"],r["height"],r["color_type"],r["depth"],r["adam7"]) for r in rows]
@@ -419,9 +456,13 @@ def main():
         parser.error(f"cannot lock {args.database}: {exc}")
     db = sqlite3.connect(args.database)
     db.execute("PRAGMA foreign_keys=ON")
+    selected_rows = [r for r in rows if r["width"] * r["height"] >= args.min_pixels
+                     and (args.raw_bytes_below is None or pixel_bytes(r) < args.raw_bytes_below)]
+    complete_keys = set()
     try:
         saved = read_series(db)
         if not args.overwrite:
+            selected, complete_keys = pending_series(db, saved, selected, {r["path"] for r in selected_rows})
             check_series(saved, selected)
         if db.execute("SELECT count(*) FROM sqlite_master WHERE type='table'").fetchone()[0]:
             migrate_series(db)
@@ -438,15 +479,9 @@ def main():
     with db:
         db.executemany("INSERT OR IGNORE INTO images VALUES (?,?,?,?,?,?,?,?,?)", images)
     record_linkage(db, ffi, encoders)
-    rows = [r for r in rows if r["width"] * r["height"] >= args.min_pixels
-            and (args.raw_bytes_below is None or pixel_bytes(r) < args.raw_bytes_below)]
-    complete_keys = set()
-    for (encoder, preset), series_id in series_ids.items():
-        complete_keys.update((path, encoder, preset) for path, in db.execute(
-            "SELECT path FROM measurements WHERE series_id=? AND status='ok'", (series_id,)))
     complete = 0
     jobs = []
-    for row in rows:
+    for row in selected_rows:
         allow_repeats = repeat_max_mb is None or pixel_bytes(row) <= repeat_max_mb * 1_000_000
         for encoder, presets in encoders.items():
             for preset in presets:
@@ -466,6 +501,7 @@ def main():
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
     errors = 0
+    unsupported = 0
     written = 0
     # Only short, read-only encodes share input buffers.
     by_path = {}
@@ -490,7 +526,7 @@ def main():
             for job in batch:
                 if stopped:
                     break
-                result = run_one(job, verify_png, encode_png, lambda: stopped)
+                result = run_one(job, verify_output, encode_image, lambda: stopped)
                 if result is not None:
                     results.append(result)
             return results
@@ -518,8 +554,11 @@ def main():
                 for result in future.result():
                     if result[4] == "ok" and len(result) == 8:
                         try:
-                            metadata = structure(result[7], inflate)
-                            result = (*result[:7], *metadata[:-1], zlib_ng.compress(metadata[-1], 5))
+                            if result[1] in NON_PNG:
+                                result = (*result[:7], len(result[7]), *([None] * 5))
+                            else:
+                                metadata = structure(result[7], inflate)
+                                result = (*result[:7], *metadata[:-1], zlib_ng.compress(metadata[-1], 5))
                         except (ValueError, OSError, zlib.error, struct.error) as exc:
                             result = (*result[:4], "error", str(exc), *([None] * 7))
                         finally:
@@ -528,7 +567,9 @@ def main():
                     if not buffered:
                         deadline = monotonic() + 0.25
                     buffered.append(result)
-                    if result[4] != "ok":
+                    if result[4] == "unsupported":
+                        unsupported += 1
+                    elif result[4] != "ok":
                         errors += 1
                         progress.write(str(result[:6]))
             if buffered and (len(buffered) >= 32 or monotonic() >= deadline or not futures):
@@ -544,7 +585,8 @@ def main():
                 break
     db.close()
     lockfile.close()
-    print(f"{len(rows)} images, {written} measurements written, {errors} errors")
+    summary = f"{len(rows)} images, {written} measurements written, {errors} errors"
+    print(summary + (f", {unsupported} unsupported" if unsupported else ""))
     return 128 + stopped if stopped else bool(errors)
 
 

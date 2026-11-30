@@ -3,3 +3,6 @@ name = "lastpng-bench"
 version = "0.1.0"
 requires-python = ">=3.10"
 dependencies = ["cffi", "tqdm", "zlib-ng"]
+
+[project.optional-dependencies]
+plot = ["matplotlib"]

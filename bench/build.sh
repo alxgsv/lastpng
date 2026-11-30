@@ -15,6 +15,8 @@ archive libpng-1.6.59 https://codeload.github.com/pnggroup/libpng/tar.gz/refs/ta
 archive zlib-ng-2.3.3 https://codeload.github.com/zlib-ng/zlib-ng/tar.gz/refs/tags/2.3.3
 zopfli_commit=ec2eabdaa8721aeef3028d2c7a82e05373db4eaf
 archive "zopfli-$zopfli_commit" "https://codeload.github.com/google/zopfli/tar.gz/$zopfli_commit"
+imagezero_commit=97427ac739fd8f93772fe54987154d81bdb5d859
+archive "imagezero-$imagezero_commit" "https://codeload.github.com/cfeck/imagezero/tar.gz/$imagezero_commit"
 build_cmake() {
     cmake -S "$src/$1" -B "$work/build-$2" -DCMAKE_INSTALL_PREFIX="$work/$2" \
         -DCMAKE_INSTALL_NAME_DIR="$work/$2/lib" -DCMAKE_BUILD_TYPE=Release "${@:3}"
@@ -47,4 +49,13 @@ zopfli_version=$(sed -n 's/^set(PACKAGE_VERSION "\(.*\)")/\1/p' "$prefix/lib/cma
 clang++ -O3 -std=c++17 -dynamiclib native/zopfli.cpp -I"$prefix/include" \
     "-DBENCH_ZOPFLI_VERSION=\"$zopfli_version\"" "-DBENCH_ZOPFLI_COMMIT=\"${zopfli_commit:0:8}\"" \
     "$prefix/lib/libzopflipng.a" "$prefix/lib/libzopfli.a" -o "$work/bin/zopflipng.dylib"
+imagezero_src="$src/imagezero-$imagezero_commit"
+imagezero_version=$(sed -n 's/^AC_INIT(\[libiz\],\[\([^]]*\)\]).*/\1/p' "$imagezero_src/configure.in")
+clang++ -O3 -std=c++17 -dynamiclib native/imagezero.cpp "$imagezero_src/libiz.cpp" "$imagezero_src/table.cpp" \
+    -I"$imagezero_src" -I"$work/png-zlib/include" \
+    "-DBENCH_IMAGEZERO_VERSION=\"$imagezero_version\"" "-DBENCH_IMAGEZERO_COMMIT=\"${imagezero_commit:0:8}\"" \
+    "$work/png-zlib/lib/libpng16.dylib" -o "$work/bin/imagezero.dylib"
+webp_prefix="$(brew --prefix webp)"
+clang++ -O3 -std=c++17 -dynamiclib native/webp.cpp -I"$work/png-zlib/include" -I"$webp_prefix/include" \
+    "$work/png-zlib/lib/libpng16.dylib" "$webp_prefix/lib/libwebp.dylib" -o "$work/bin/webp.dylib"
 cargo build --release --locked

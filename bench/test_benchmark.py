@@ -21,7 +21,7 @@ class MeasurementTests(unittest.TestCase):
             return value, bytes([value, calls])
 
         return benchmark.run_one(("file.png", "lastpng", "1", 3),
-                                 lambda source, data: 7, encode, stopped)
+                                 lambda encoder, source, data: 7, encode, stopped)
 
     def test_fastest_success_counts_failed_attempts(self):
         result = self.run_measurement([20, ValueError("failed"), 10])
@@ -46,9 +46,21 @@ class MeasurementTests(unittest.TestCase):
         with patch.object(benchmark, "CORPUS", benchmark.HERE):
             values = iter([10, 20])
             result = benchmark.run_one(("file.png", "lastpng", "1", 2),
-                                       lambda source, data: -1,
+                                       lambda encoder, source, data: -1,
                                        lambda *args: (next(values), b"png"), lambda: False)
-        self.assertEqual(result[3:6], (2, "error", "PNG decode or pixel verification failed"))
+        self.assertEqual(result[3:6], (2, "error", "image decode or pixel verification failed"))
+
+    def test_unsupported_input_is_not_retried_or_counted_as_an_encode(self):
+        calls = []
+        def encode(*args):
+            calls.append(args)
+            raise benchmark.UnsupportedInput('requires opaque RGB8')
+        result = benchmark.run_one(('file.png', 'imagezero', 'default', 3),
+                                   lambda *args: self.fail('unsupported input must not be verified'),
+                                   encode, lambda: False)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(result[:6], ('file.png', 'imagezero', 'default', 0, 'unsupported', 'requires opaque RGB8'))
+        self.assertEqual(result[6:], (None,) * 7)
 
 
 class MigrationTests(unittest.TestCase):
@@ -183,6 +195,45 @@ class MigrationTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, field):
                     benchmark.prepare_series(db, [dict(original, preset='2'), changed], False)
                 self.assertEqual(before, list(db.iterdump()))
+
+    def test_completed_series_skip_settings_checks_and_preserve_results(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                db = self.series_database()
+                db.execute("UPDATE measurements SET status='unsupported' WHERE path='other.png'")
+                db.commit()
+                if not legacy:
+                    benchmark.migrate_series(db)
+                saved = benchmark.read_series(db)
+                original = next(iter(saved.values()))
+                changed = dict(original, workers=8, repeats=1)
+                before = list(db.iterdump())
+                pending, complete = benchmark.pending_series(db, saved, [changed], {'file.png', 'other.png'})
+                self.assertEqual(pending, [])
+                self.assertEqual(complete, {('file.png', 'lastpng', '1'), ('other.png', 'lastpng', '1')})
+                self.assertEqual(benchmark.check_series(saved, pending), [])
+                self.assertEqual(before, list(db.iterdump()))
+
+    def test_pending_series_still_check_settings_and_respect_file_selection(self):
+        db = self.series_database()
+        benchmark.migrate_series(db)
+        original = next(iter(benchmark.read_series(db).values()))
+        benchmark.prepare_series(db, [dict(original, preset='2')], False)
+        db.execute("UPDATE measurements SET status='error' WHERE path='other.png'")
+        db.commit()
+        saved = benchmark.read_series(db)
+        changed = dict(original, workers=8, repeats=1)
+        selected = [changed, dict(changed, preset='2')]
+        before = list(db.iterdump())
+        for paths in ({'file.png', 'other.png'}, {'file.png', 'missing.png'}):
+            with self.subTest(paths=paths):
+                pending, _ = benchmark.pending_series(db, saved, selected, paths)
+                self.assertEqual(pending, selected)
+                with self.assertRaisesRegex(ValueError, 'workers: saved 4, requested 8'):
+                    benchmark.prepare_series(db, pending, False)
+                self.assertEqual(before, list(db.iterdump()))
+        pending, _ = benchmark.pending_series(db, saved, selected, {'file.png'})
+        self.assertEqual(pending, [selected[1]])
 
     def test_version_change_warns_and_resumes_without_replacing_saved_results(self):
         db = self.series_database()
