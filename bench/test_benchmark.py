@@ -1,10 +1,79 @@
 import io
+import argparse
 import sqlite3
 import unittest
 from unittest.mock import patch
 
 import benchmark
 from zlib_ng import zlib_ng
+
+
+class EncoderSelectionTests(unittest.TestCase):
+    @unittest.skipUnless(hasattr(argparse.HelpFormatter, '_set_color'), 'requires argparse color support')
+    def test_short_encoder_help_retains_native_argparse_colors(self):
+        parser = argparse.ArgumentParser(formatter_class=benchmark.EncoderHelpFormatter, color=True)
+        database = parser.add_argument('database')
+        action = parser.add_argument('--encoder', nargs='+', metavar=benchmark.ENCODER_METAVAR)
+        with patch('_colorize.can_colorize', return_value=True):
+            help_text = parser.format_help()
+            formatter = parser._get_formatter()
+            database_usage = formatter._format_actions_usage([database], [])
+            self.assertIn(database_usage, help_text.split('\n\n', 1)[0])
+        options = help_text.split('options:', 1)[1]
+        self.assertRegex(options, r'\x1b\[[0-9;]+m--encoder\x1b\[0m')
+        self.assertIn('NAME[:PRESET,...]', options)
+        self.assertNotIn('{' + ','.join(benchmark.PRESETS) + '}', options)
+        self.assertEqual(action.metavar, benchmark.ENCODER_METAVAR)
+
+    def test_usage_lists_encoders_and_help_lists_presets_one_encoder_per_line(self):
+        with patch('sys.argv', ['benchmark.py', '--help']), patch('sys.stdout', new_callable=io.StringIO) as stdout:
+            with self.assertRaises(SystemExit) as caught:
+                benchmark.main()
+            self.assertEqual(caught.exception.code, 0)
+        help_text = stdout.getvalue()
+        self.assertRegex(help_text, r'^usage: .* database(?: \[|\n)')
+        options = help_text.split('options:', 1)[1]
+        self.assertNotIn('{' + ','.join(benchmark.PRESETS) + '}', options)
+        self.assertIn('--encoder NAME[:PRESET,...]', options)
+        for encoder, presets in benchmark.PRESETS.items():
+            self.assertIn(f"{encoder}:{','.join(presets)}", [line.strip() for line in help_text.splitlines()])
+        with patch('sys.argv', ['benchmark.py']), patch('sys.stderr', new_callable=io.StringIO) as stderr:
+            with self.assertRaises(SystemExit):
+                benchmark.main()
+        self.assertIn('{' + ','.join(benchmark.PRESETS) + '}[:PRESET,...]', stderr.getvalue())
+
+    def test_defaults_preserve_png_selection_and_expert_level_exclusions(self):
+        self.assertEqual(benchmark.select_encoders(None),
+                         {e: p for e, p in benchmark.PRESETS.items() if e not in benchmark.NON_PNG})
+        self.assertEqual(benchmark.select_encoders(['avif-aom', 'jxl']),
+                         {'avif-aom': tuple(map(str, range(9))), 'jxl': tuple(map(str, range(1, 11)))})
+        self.assertEqual(benchmark.select_encoders(['avif-aom:9,10', 'jxl:11']),
+                         {'avif-aom': ('9', '10'), 'jxl': ('11',)})
+
+    def test_presets_belong_to_each_encoder_and_repeated_selections_merge(self):
+        self.assertEqual(benchmark.select_encoders(['lastpng:3,1', 'webp:5,6', 'lastpng:2']),
+                         {'lastpng': ('1', '2', '3'), 'webp': ('5', '6')})
+        self.assertEqual(benchmark.select_encoders(['lastpng:1', 'lastpng', 'lastpng:2']),
+                         {'lastpng': benchmark.PRESETS['lastpng']})
+        self.assertEqual(benchmark.select_encoders(['lastpng', 'lastpng:1']),
+                         {'lastpng': benchmark.PRESETS['lastpng']})
+
+    def test_invalid_selections_fail_before_loading_native_libraries(self):
+        for selection in ('unknown', 'lastpng:fastest', 'lastpng:', ':1', 'lastpng:1,,2'):
+            with self.subTest(selection=selection), patch('sys.argv', ['benchmark.py', 'test.sqlite', '--encoder', selection]), \
+                    patch('sys.stderr', new_callable=io.StringIO), patch.object(benchmark, 'load_rust') as load:
+                with self.assertRaises(SystemExit) as caught:
+                    benchmark.main()
+                self.assertEqual(caught.exception.code, 2)
+                load.assert_not_called()
+
+    def test_separate_preset_option_is_rejected(self):
+        with patch('sys.argv', ['benchmark.py', 'test.sqlite', '--preset', '1']), \
+                patch('sys.stderr', new_callable=io.StringIO) as stderr:
+            with self.assertRaises(SystemExit) as caught:
+                benchmark.main()
+            self.assertEqual(caught.exception.code, 2)
+            self.assertIn('unrecognized arguments: --preset 1', stderr.getvalue())
 
 
 class MeasurementTests(unittest.TestCase):

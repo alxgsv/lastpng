@@ -18,23 +18,13 @@ import zlib
 from cffi import FFI
 from tqdm import tqdm
 from zlib_ng import zlib_ng
+from encoder_selection import ENCODER_METAVAR, NON_PNG, PRESET_HELP, PRESETS, EncoderHelpFormatter, parse_selectors
 
 HERE = Path(__file__).resolve().parent
 CORPUS = HERE.parent / "corpus"
 BIN = Path(os.environ.get("LASTPNG_BENCH_BIN", HERE / ".build/bin"))
 LINUX = platform.system() == "Linux"
 LIB_EXT = "so" if LINUX else "dylib"
-PRESETS = {
-    "png-zlib": tuple(map(str, range(1, 10))),
-    "png-ng": tuple(map(str, range(1, 10))),
-    "rust-png": ("fastest", "fast", "1", "2", "3", "4", "5", "balanced", "7", "8", "high"),
-    "oxipng": tuple(map(str, range(7))),
-    "zopflipng": ("default", "5"),
-    "lastpng": ("1", "2", "3", "4", "5", "6"),
-    "imagezero": ("default",),
-    "webp": tuple(map(str, range(10))),
-}
-NON_PNG = ("imagezero", "webp")
 
 SERIES_KEY = ("corpus", "os", "arch", "encoder", "preset")
 SERIES_SETTINGS = ("cpu", "workers", "repeats", "repeat_max_mb", "version", "boundary")
@@ -53,6 +43,91 @@ MEASUREMENTS_SCHEMA = """CREATE TABLE measurements(
 
 class UnsupportedInput(ValueError):
     pass
+
+
+def select_encoders(values):
+    selected = parse_selectors(values or [e for e in PRESETS if e not in NON_PNG])
+    encoders = {}
+    for encoder, presets in selected.items():
+        if encoder not in PRESETS:
+            raise ValueError(f"unknown encoder: {encoder}; choose from {', '.join(PRESETS)}")
+        available = PRESETS[encoder]
+        if presets is None:
+            encoders[encoder] = {"avif-aom": available[:9], "jxl": available[:-1]}.get(encoder, available)
+        else:
+            missing = presets.difference(available)
+            if missing:
+                raise ValueError(f"unknown presets for {encoder}: {', '.join(sorted(missing))}")
+            encoders[encoder] = tuple(p for p in available if p in presets)
+    return encoders
+
+
+NATIVE_CDEF = """
+    typedef struct { const unsigned char *data; size_t size; } BufferView;
+    typedef struct {
+        uint32_t width, height, depth, color;
+        BufferView pixels, palette, transparency, encoded;
+    } ImageView;
+    long long prepare_native_source(const char *, const char *, void **, ImageView *, char *, size_t);
+    void free_native_source(void *);
+    void *prepare_reference(const char *);
+    void free_reference(void *);
+    void reference_image(const void *, ImageView *);
+    long long encode_native(const char *, const ImageView *, const unsigned char **, size_t *, void **);
+    long long verify_native(const ImageView *, const unsigned char *, size_t);
+    void free_native(void *);
+"""
+
+
+def load_rust(ffi):
+    ffi.cdef(NATIVE_CDEF)
+    path = Path(os.environ.get("CARGO_TARGET_DIR", HERE / "target")) / f"release/liblastpng_bench.{LIB_EXT}"
+    return ffi.dlopen(str(path))
+
+
+class NativeAdapter:
+    def __init__(self, ffi, rust, library, name):
+        self.ffi = ffi
+        self.rust = rust
+        self.library = library
+        self.name = name
+
+    def encode(self, preset, source):
+        ffi = self.ffi
+        error = ffi.new("char[1501]")
+        source_owner = ffi.new("void **")
+        image = ffi.new("ImageView *")
+        result = self.rust.prepare_native_source(self.name.encode(), source, source_owner, image, error, ffi.sizeof(error))
+        if result == -2:
+            raise UnsupportedInput(f"{self.name} does not support this source representation")
+        if result < 0:
+            raise ValueError(ffi.string(error).decode(errors="replace"))
+        prepared = ffi.gc(source_owner[0], self.rust.free_native_source)
+        output = ffi.new("const unsigned char **")
+        size = ffi.new("size_t *")
+        owner = ffi.new("void **")
+        ns = self.library.encode_native(preset.encode(), image, output, size, owner)
+        # Keep the borrowed pixel buffers alive throughout the native call.
+        ffi.release(prepared)
+        if ns == -2:
+            raise UnsupportedInput(f"{self.name} does not support these image dimensions")
+        if ns < 0:
+            raise ValueError(f"{self.name} encoding failed")
+        handle = owner[0]
+        owned = ffi.gc(output[0], lambda data: self.library.free_native(handle))
+        return ns, ffi.buffer(owned, size[0])
+
+    def verify(self, source, data):
+        ffi = self.ffi
+        reference = self.rust.prepare_reference(source)
+        if reference == ffi.NULL:
+            raise ValueError("cannot decode reference PNG")
+        reference = ffi.gc(reference, self.rust.free_reference)
+        image = ffi.new("ImageView *")
+        self.rust.reference_image(reference, image)
+        result = self.library.verify_native(image, ffi.from_buffer(data), len(data))
+        ffi.release(reference)
+        return result
 
 
 def read_series(db):
@@ -326,7 +401,7 @@ def record_linkage(db, ffi, encoders):
 
 
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(formatter_class=EncoderHelpFormatter)
     parser.add_argument("database", type=Path)
     parser.add_argument("--linkage-only", action="store_true", help="record libpng adapter dependencies without measuring images")
     parser.add_argument("--workers", type=int, choices=range(1, 11), default=4)
@@ -334,11 +409,16 @@ def main():
     parser.add_argument("--repeat-max-mb", type=int, default=2, help="repeat inputs up to this many decimal MB of packed pixels (default: 2)")
     parser.add_argument("--min-pixels", type=int, default=0, help="minimum width times height (inclusive)")
     parser.add_argument("--raw-bytes-below", type=int, help="only measure inputs with fewer packed pixel bytes")
-    parser.add_argument("--encoder", choices=PRESETS, nargs="+", action="extend", help="select one or more encoders (repeatable)")
-    parser.add_argument("--preset", nargs="+", metavar="NAME", help="select matching presets of the chosen encoders")
+    parser.add_argument("--encoder", nargs="+", action="extend",
+                        metavar=ENCODER_METAVAR,
+                        help="select encoders and optional presets (repeatable; default: six PNG encoders)\n" + PRESET_HELP)
     parser.add_argument("--overwrite", action="store_true", help="clear entire selected encoder/preset series before measuring")
     parser.add_argument("--resume", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    try:
+        encoders = select_encoders(args.encoder)
+    except ValueError as exc:
+        parser.error(str(exc))
     ffi = FFI()
     if args.linkage_only:
         adapters = {name: ffi.dlopen(str(BIN / f"{name}.{LIB_EXT}")) for name in ("png-zlib", "png-ng")}
@@ -346,14 +426,11 @@ def main():
             record_linkage(db, ffi, adapters)
         return
     ffi.cdef("""long long verify_png_bytes(const char *source, const unsigned char *output, size_t size);
-                void *prepare_reference(const char *);
-                void free_reference(void *);
                 long long verify_reference(const void *, const unsigned char *, size_t);""")
-    rust_path = Path(os.environ.get("CARGO_TARGET_DIR", HERE / "target")) / f"release/liblastpng_bench.{LIB_EXT}"
-    rust = ffi.dlopen(str(rust_path))
+    rust = load_rust(ffi)
     def verify_output(encoder, source, data):
         if encoder in NON_PNG:
-            return native[encoder].verify_native(source, ffi.from_buffer(data), len(data))
+            return adapters[encoder].verify(source, data)
         if worker.shared:
             if worker.reference == ffi.NULL:
                 worker.reference = rust.prepare_reference(source)
@@ -370,20 +447,9 @@ def main():
         parser.error("--repeat-max-mb must be nonnegative")
     repeat_max_mb = args.repeat_max_mb
     rows = [json.loads(line) for line in (CORPUS / "manifest.jsonl").read_text().splitlines()]
-    encoders = {e: PRESETS[e] for e in (args.encoder or [e for e in PRESETS if e not in NON_PNG])}
-    if args.preset:
-        requested = set(args.preset)
-        unknown = requested.difference(*encoders.values())
-        if unknown:
-            parser.error(f"unknown preset for selected encoders: {', '.join(sorted(unknown))}")
-        encoders = {e: tuple(p for p in presets if p in requested)
-                    for e, presets in encoders.items() if requested.intersection(presets)}
-    ffi.cdef("""long long encode_native(const char *, const char *,
-                const unsigned char **, size_t *, void **);
-                void free_native(void *);
-                long long verify_native(const char *, const unsigned char *, size_t);""")
     native = {e: ffi.dlopen(str(BIN / f"{e}.{LIB_EXT}"))
               for e in encoders if e in ("png-zlib", "png-ng", "zopflipng", *NON_PNG)}
+    adapters = {e: NativeAdapter(ffi, rust, library, e) for e, library in native.items()}
     ffi.cdef("const char *encoder_version(const char *);")
     worker = threading.local()
     rust_encoders = ("rust-png", "oxipng", "lastpng")
@@ -420,20 +486,7 @@ def main():
             length = size[0]
             owned = ffi.gc(output[0], lambda data: rust.free_png(data, length))
             return ns, ffi.buffer(owned, length)
-        output = ffi.new("const unsigned char **")
-        size = ffi.new("size_t *")
-        owner = ffi.new("void **")
-        library = native[encoder]
-        ns = library.encode_native(preset.encode(), source, output, size, owner)
-        if encoder == "imagezero" and ns == -2:
-            raise UnsupportedInput("ImageZero requires RGB/RGBA input with opaque RGB8-equivalent pixels and dimensions up to 16384")
-        if encoder == "webp" and ns == -2:
-            raise UnsupportedInput("WebP requires RGBA8-equivalent pixels and dimensions up to 16383")
-        if ns < 0:
-            raise ValueError(f"{encoder} encoding failed")
-        handle = owner[0]
-        owned = ffi.gc(output[0], lambda data: library.free_native(handle))
-        return ns, ffi.buffer(owned, size[0])
+        return adapters[encoder].encode(preset, source)
     if LINUX:
         cpu = next((line.partition(":")[2].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
                     if line.startswith("model name")), platform.machine())
@@ -444,7 +497,8 @@ def main():
                        rustc=subprocess.check_output(["rustc","-V"], text=True).strip())
     profiles = [(e, ffi.string((native[e] if e in native else rust).encoder_version(e.encode())).decode(),
                  {"zopflipng": "png-memory-to-png", "imagezero": "pixels-to-iz",
-                  "webp": "pixels-to-webp"}.get(e, "pixels-to-png"))
+                  "webp": "pixels-to-webp", "avif-aom": "pixels-to-avif",
+                  "jxl": "pixels-to-jxl", "qoi": "pixels-to-qoi"}.get(e, "pixels-to-png"))
                 for e in encoders]
     selected = [dict(environment, encoder=e, preset=p, version=v, boundary=b)
                 for e,v,b in profiles for p in encoders[e]]

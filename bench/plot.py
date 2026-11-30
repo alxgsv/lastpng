@@ -4,7 +4,8 @@ from dataclasses import dataclass
 import math
 from pathlib import Path
 import sqlite3
-from statistics import quantiles
+from statistics import median
+from encoder_selection import ENCODER_METAVAR, NON_PNG, PRESET_HELP, PRESETS, EncoderHelpFormatter, parse_selectors
 
 
 @dataclass(frozen=True)
@@ -14,8 +15,7 @@ class Point:
     seconds: float
     megabytes: float
     mpx_per_second: float | None = None
-    p10: float | None = None
-    p90: float | None = None
+    percent: float | None = None
 
 
 @dataclass(frozen=True)
@@ -24,22 +24,6 @@ class Comparison:
     images: int
     cpu: str
     platform: str
-
-
-def parse_selectors(values):
-    selected = {}
-    for value in values:
-        encoder, separator, presets = value.partition(':')
-        names = presets.split(',') if separator else None
-        if not encoder or (names is not None and any(not name for name in names)):
-            raise ValueError(f'invalid encoder selector: {value!r}; use encoder or encoder:preset,preset')
-        if encoder not in selected:
-            selected[encoder] = set(names) if names is not None else None
-        elif names is None:
-            selected[encoder] = None
-        elif selected[encoder] is not None:
-            selected[encoder].update(names)
-    return selected
 
 
 def load_comparison(database, selectors, speed=False):
@@ -86,21 +70,22 @@ def load_comparison(database, selectors, speed=False):
         speeds = {}
         if speed and totals:
             samples = {series_id: [] for series_id in ids}
-            for series_id, pixels, ns in db.execute(shared_sql + f'''
-                    SELECT m.series_id,i.width*i.height,m.encode_ns
+            for series_id, pixels, ns, encoded, raw in db.execute(shared_sql + f'''
+                    SELECT m.series_id,i.width*i.height,m.encode_ns,m.png_bytes,
+                        ((i.width * CASE i.color WHEN 0 THEN 1 WHEN 2 THEN 3 WHEN 3 THEN 1
+                            WHEN 4 THEN 2 WHEN 6 THEN 4 END * i.depth + 7) / 8) * i.height
                     FROM measurements m JOIN shared ON shared.path=m.path
                     JOIN benchmark_series s ON s.id=m.series_id
                     JOIN images i ON i.corpus=s.corpus AND i.path=m.path
                     WHERE m.series_id IN ({placeholders})''', parameters):
-                samples[series_id].append((pixels, ns))
-            for series_id, count, ns, _ in totals:
+                samples[series_id].append((pixels, ns, encoded, raw))
+            for series_id, count, _, _ in totals:
                 values = samples[series_id]
-                if len(values) != count or any(pixels is None or pixels <= 0 for pixels, _ in values):
-                    raise ValueError('speed mode requires image dimensions for every shared sample')
-                rates = [pixels * 1000 / elapsed for pixels, elapsed in values]
-                percentiles = quantiles(rates, n=10, method='inclusive') if count > 1 else rates * 9
-                speeds[series_id] = (sum(pixels for pixels, _ in values) * 1000 / ns,
-                                    percentiles[0], percentiles[-1])
+                if len(values) != count or any(pixels is None or pixels <= 0 or raw is None or raw <= 0
+                                               for pixels, _, _, raw in values):
+                    raise ValueError('speed mode requires image dimensions and pixel formats for every shared sample')
+                speeds[series_id] = (median(pixels * 1000 / ns for pixels, ns, _, _ in values),
+                                    median(encoded / raw * 100 for _, _, encoded, raw in values))
     if not totals:
         raise ValueError('selected presets have no shared successful samples')
     counts = {row[1] for row in totals}
@@ -108,7 +93,7 @@ def load_comparison(database, selectors, speed=False):
         raise ValueError('selected presets do not have one common sample set')
     aggregate = {row[0]: row[2:] for row in totals}
     points = [Point(row[5], row[6], aggregate[row[0]][0] / 1e9, aggregate[row[0]][1] / 1e6,
-                    *speeds.get(row[0], (None, None, None)))
+                    *speeds.get(row[0], (None, None)))
               for row in series]
     return Comparison(points, counts.pop(), cpu, f'{operating_system}/{architecture}')
 
@@ -117,7 +102,7 @@ def size_limits(sizes):
     low, high = min(sizes), max(sizes)
     padding = (high - low if high > low else high) * .08
     upper = high + padding
-    lower = 0 if low <= upper / 2 else max(0, low - padding)
+    lower = 0 if low <= upper * .33 else low
     return lower, upper
 
 
@@ -129,9 +114,10 @@ def place_labels(fig, ax, groups, colors, speed=False):
     renderer = fig.canvas.get_renderer()
     bounds = ax.bbox
     xvalue = lambda point: point.mpx_per_second if speed else point.seconds
-    vertices = {encoder: ax.transData.transform([(xvalue(p), p.megabytes) for p in points])
+    yvalue = lambda point: point.percent if speed else point.megabytes
+    vertices = {encoder: ax.transData.transform([(xvalue(p), yvalue(p)) for p in points])
                 for encoder, points in groups.items()}
-    curves = [] if speed else [PlotPath(points) for points in vertices.values() if len(points) > 1]
+    curves = [PlotPath(points) for points in vertices.values() if len(points) > 1]
     occupied = [Bbox.from_bounds(x - 6, y - 6, 12, 12) for points in vertices.values() for x, y in points]
 
     def available(box):
@@ -202,7 +188,7 @@ def place_labels(fig, ax, groups, colors, speed=False):
 
     for encoder, points in groups.items():
         for index, point in enumerate(points):
-            label = ax.annotate(point.preset, (xvalue(point), point.megabytes), xytext=(0, 0),
+            label = ax.annotate(point.preset, (xvalue(point), yvalue(point)), xytext=(0, 0),
                                 textcoords='offset points', ha='center', va='center',
                                 fontsize=11, color=colors[encoder],
                                 bbox=dict(boxstyle='round,pad=.04', fc='white', ec='none', alpha=.94))
@@ -246,25 +232,26 @@ def render(comparison, output, database_name, speed=False, linear=False):
         'axes.labelcolor': '#334655',
     })
     fig, ax = plt.subplots(figsize=(14.6, 8))
-    fig.subplots_adjust(left=.085, right=.977, bottom=.14, top=.865)
-    png_encoders = {'lastpng', 'png-zlib', 'png-ng', 'rust-png', 'oxipng', 'zopflipng'}
+    fig.subplots_adjust(left=.06, right=.977, bottom=.105, top=.865)
+    png_encoders = set(PRESETS).difference(NON_PNG)
     prefix = 'PNG' if all(p.encoder in png_encoders for p in comparison.points) else 'Shared samples:'
     title = f'{prefix} size and encoding {"speed" if speed else "time"}'
-    fig.text(.085, .94, title, fontsize=24,
+    fig.text(.06, .94, title, fontsize=24,
              weight='bold', color='#172b3b')
-    fig.text(.085, .897, f'{comparison.cpu}   ·   {comparison.platform}   ·   '
+    fig.text(.06, .897, f'{comparison.cpu}   ·   {comparison.platform}   ·   '
              f'{comparison.images:,} shared images   ·   {len(comparison.points)} presets',
              fontsize=12, color='#4d5c66')
     xvalue = lambda point: point.mpx_per_second if speed else point.seconds
-    times = ([value for p in comparison.points for value in (p.mpx_per_second, p.p10, p.p90)]
-             if speed else [p.seconds for p in comparison.points])
+    yvalue = lambda point: point.percent if speed else point.megabytes
+    times = [xvalue(p) for p in comparison.points]
     logarithmic = speed or not linear
     xlimits = (min(times) / 1.45, max(times) * 1.5) if logarithmic else (0, max(times) * 1.08)
+    sizes = [yvalue(p) for p in comparison.points]
     ax.set(xscale='log' if logarithmic else 'linear', xlim=xlimits,
-           ylim=size_limits([p.megabytes for p in comparison.points]),
-           xlabel=('Encoding speed (MPx/s, log scale)' if speed else
+           ylim=size_limits(sizes),
+           xlabel=('Median encoding speed (MPx/s, log scale)' if speed else
                    'Total encoding time (seconds)' if linear else 'Total encoding time (seconds, log scale)'),
-           ylabel='Total encoded size (MB)')
+           ylabel='Median encoded size (% of source raster)' if speed else 'Total encoded size (MB)')
     if logarithmic:
         ax.xaxis.set_major_locator(LogLocator(base=10))
         ax.xaxis.set_minor_locator(LogLocator(base=10, subs=range(2, 10)))
@@ -273,7 +260,22 @@ def render(comparison, output, database_name, speed=False, linear=False):
         minor_labels = (2, 3, 5) if math.log10(xlimits[1] / xlimits[0]) < 1 else (3,)
         ax.xaxis.set_minor_formatter(FuncFormatter(lambda value, _: f'{value:,.6g}' if
             any(math.isclose(value / 10 ** math.floor(math.log10(value)), digit) for digit in minor_labels) else ''))
+    if not speed:
+        labels = [(value, label) for minor in (False, True)
+                  for value, label in zip(ax.get_xticks(minor=minor), ax.get_xticklabels(minor=minor))
+                  if xlimits[0] <= value <= xlimits[1] and label.get_text()]
+        if labels:
+            min(labels, key=lambda item: item[0])[1].set_visible(False)
     ax.yaxis.set_major_formatter(FuncFormatter(lambda value, _: f'{value:,.6g}'))
+    lower, upper = ax.get_ylim()
+    automatic_ticks = ax.get_yticks()
+    step = automatic_ticks[1] - automatic_ticks[0]
+    lower = math.floor(lower / step) * step
+    ax.set_ylim(lower, upper)
+    ticks = [lower] + [value for value in ax.get_yticks()
+                       if lower + (upper - lower) * .035 < value <= upper]
+    ax.set_yticks(ticks)
+    ax.get_yticklabels()[0].set_fontweight('bold')
     ax.grid(axis='y', color='#dae1e7', linewidth=.55)
     ax.grid(axis='x', which='major', color='#bdc8d1', linewidth=.45)
     ax.grid(axis='x', which='minor', color='#dae1e7', linewidth=.25)
@@ -284,7 +286,7 @@ def render(comparison, output, database_name, speed=False, linear=False):
               for name in dict.fromkeys(p.encoder for p in comparison.points)}
     known = {'lastpng': '#005EA7', 'imagezero': '#7052AA', 'rust-png': '#00795D',
              'png-zlib': '#B03279', 'png-ng': '#727B26', 'oxipng': '#B24A0C', 'zopflipng': '#433A31',
-             'webp': '#C52B36', 'avif-aom': '#008C99'}
+             'webp': '#C52B36', 'avif-aom': '#008C99', 'jxl': '#6B4C1D', 'qoi': '#525960'}
     palette = iter(to_hex(color) for color in plt.get_cmap('tab20').colors)
     colors = {}
     for name in groups:
@@ -295,15 +297,11 @@ def render(comparison, output, database_name, speed=False, linear=False):
                 color = next(palette)
         colors[name] = color
         points = groups[name]
-        if speed:
-            for p in points:
-                ax.plot([p.p10, p.p90], [p.megabytes, p.megabytes], color=color,
-                        linewidth=.2, marker='|', markersize=5, markeredgewidth=.2, zorder=2)
-        ax.plot([xvalue(p) for p in points], [p.megabytes for p in points],
-                color=color, linewidth=.25, linestyle='none' if speed else '-',
+        ax.plot([xvalue(p) for p in points], [yvalue(p) for p in points],
+                color=color, linewidth=.25, linestyle='-',
                 marker='o', markersize=5.7, markeredgewidth=0, zorder=3)
-    spread = '   ·   Speed: total MPx / total seconds; bars: per-image p10–p90' if speed else ''
-    fig.text(.085, .045, f'Same successful samples for every point   ·   Encoded file sizes   ·   {database_name}{spread}',
+    metric = 'Per-image medians; size: encoded / source raster' if speed else 'Encoded file sizes'
+    fig.text(.06, .025, f'Same successful samples for every point   ·   {metric}   ·   {database_name}',
              fontsize=10, color='#62717c')
     place_labels(fig, ax, groups, colors, speed)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -311,13 +309,49 @@ def render(comparison, output, database_name, speed=False, linear=False):
     plt.close(fig)
 
 
+def tradeoff_table(comparison):
+    lines = [
+        '### Time/size tradeoffs', '',
+        'Pareto frontier on the shared samples; minimum saving: 1% per doubling of total encode time.',
+        'All values use total time and encoded size, including with `--speed`.', '',
+    ]
+    rows = [('Encoder', 'Preset', 'Seconds', 'MB')]
+    best_size = math.inf
+    retained = None
+    for point in sorted(comparison.points, key=lambda p: (p.seconds, p.megabytes)):
+        if point.megabytes >= best_size:
+            continue
+        best_size = point.megabytes
+        decimals = max(0, 2 - math.floor(math.log10(point.seconds)))
+        row = (point.encoder, point.preset, f'{point.seconds:.{decimals}f}', f'{point.megabytes:.0f}')
+        if retained is None:
+            rows.append(row)
+            retained = point
+            continue
+        time_ratio = point.seconds / retained.seconds
+        gain = -math.expm1(math.log(point.megabytes / retained.megabytes) / math.log2(time_ratio)) * 100
+        keep = gain >= 1 or math.isclose(gain, 1)
+        if not keep:
+            continue
+        rows.append(row)
+        retained = point
+    widths = [max(3, *(len(row[i]) for row in rows)) for i in range(4)]
+    for index, row in enumerate(rows):
+        lines.append('| ' + ' | '.join(value.rjust(width) if i >= 2 else value.ljust(width)
+                                      for i, (value, width) in enumerate(zip(row, widths))) + ' |')
+        if index == 0:
+            lines.append('| ' + ' | '.join('-' * (width - 1) + ':' if i >= 2 else '-' * width
+                                          for i, width in enumerate(widths)) + ' |')
+    return '\n'.join(lines)
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=EncoderHelpFormatter)
     parser.add_argument('database', type=Path)
-    parser.add_argument('--speed', action='store_true', help='plot MPx/s with per-image p10–p90 intervals')
+    parser.add_argument('--speed', action='store_true', help='plot per-image median MPx/s and encoded size as a percentage of source raster')
     parser.add_argument('--linear', action='store_true', help='use a linear time axis (does not affect --speed)')
-    parser.add_argument('--encoder', nargs='+', action='extend', default=[], metavar='NAME[:PRESET,...]',
-                        help='encoders and optional presets; default: all current presets in the database')
+    parser.add_argument('--encoder', nargs='+', action='extend', default=[], metavar=ENCODER_METAVAR,
+                        help='encoders and optional presets; default: all current presets in the database\n' + PRESET_HELP)
     parser.add_argument('-o', '--output', type=Path, required=True, metavar='FILE.svg|FILE.png',
                         help='SVG or PNG output path')
     args = parser.parse_args()
@@ -329,6 +363,7 @@ def main():
     except (ValueError, sqlite3.Error) as error:
         parser.error(str(error))
     print(f'{comparison.images:,} shared images, {len(comparison.points)} presets -> {args.output}')
+    print('\n' + tradeoff_table(comparison))
 
 
 if __name__ == '__main__':

@@ -1,0 +1,53 @@
+"""Shared encoder presets and selection syntax for benchmarks and plots."""
+import argparse
+from copy import copy
+
+PRESETS = {
+    "png-zlib": tuple(map(str, range(1, 10))),
+    "png-ng": tuple(map(str, range(1, 10))),
+    "rust-png": ("fastest", "fast", "1", "2", "3", "4", "5", "balanced", "7", "8", "high"),
+    "oxipng": tuple(map(str, range(7))),
+    "zopflipng": ("default", "5"),
+    "lastpng": ("1", "2", "3", "4", "5", "6"),
+    "imagezero": ("default",),
+    "webp": tuple(map(str, range(10))),
+    "avif-aom": tuple(map(str, range(11))),
+    "jxl": tuple(map(str, range(1, 12))),
+    "qoi": ("default",),
+}
+NON_PNG = ("imagezero", "webp", "avif-aom", "jxl", "qoi")
+ENCODER_METAVAR = ("{" + ",".join(PRESETS) + "}[:PRESET,...]", "NAME[:PRESET,...]")
+PRESET_HELP = "\n".join(f"{encoder}:{','.join(presets)}" for encoder, presets in PRESETS.items())
+
+
+class EncoderHelpFormatter(argparse.RawTextHelpFormatter):
+    def _format_usage(self, usage, actions, groups, prefix):
+        database = next((action for action in actions if action.dest == "database"), None)
+        if usage is None and database is not None:
+            formatter = copy(self)
+            formatter._prog = f"{self._prog} {self._format_actions_usage([database], groups)}"
+            return argparse.RawTextHelpFormatter._format_usage(
+                formatter, usage, [action for action in actions if action is not database], groups, prefix)
+        return super()._format_usage(usage, actions, groups, prefix)
+
+    def _format_action_invocation(self, action):
+        if action.dest == "encoder":
+            action = copy(action)
+            action.metavar = "NAME[:PRESET,...]"
+        return super()._format_action_invocation(action)
+
+
+def parse_selectors(values):
+    selected = {}
+    for value in values:
+        encoder, separator, presets = value.partition(':')
+        names = presets.split(',') if separator else None
+        if not encoder or (names is not None and any(not name for name in names)):
+            raise ValueError(f'invalid encoder selector: {value!r}; use encoder or encoder:preset,preset')
+        if encoder not in selected:
+            selected[encoder] = set(names) if names is not None else None
+        elif names is None:
+            selected[encoder] = None
+        elif selected[encoder] is not None:
+            selected[encoder].update(names)
+    return selected

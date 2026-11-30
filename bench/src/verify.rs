@@ -1,23 +1,18 @@
-use std::{ffi::c_char, io::Cursor, slice, time::Instant};
+use std::{ffi::c_char, slice, time::Instant};
 
 use crate::Result;
 
 pub struct Rgba {
-    width: u32,
-    height: u32,
-    depth: usize,
-    pixels: Vec<u8>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) depth: usize,
+    pub(crate) pixels: Vec<u8>,
 }
 
 fn decode(bytes: &[u8]) -> Result<Rgba> {
-    let mut decoder = png::Decoder::new(Cursor::new(bytes));
-    decoder.set_limits(png::Limits { bytes: 512 << 20 });
-    decoder.set_transformations(png::Transformations::EXPAND);
-    let mut reader = decoder.read_info()?;
-    let mut raw = vec![0; reader.output_buffer_size().ok_or("invalid dimensions")?];
-    let frame = reader.next_frame(&mut raw)?;
-    reader.finish()?;
-    raw.truncate(frame.buffer_size());
+    let image = crate::decode(bytes, png::Transformations::EXPAND)?;
+    let frame = image.frame;
+    let raw = image.raw;
     let sample = if frame.bit_depth == png::BitDepth::Sixteen {
         2
     } else {

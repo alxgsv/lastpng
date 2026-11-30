@@ -1,4 +1,5 @@
-#include "png_read.hpp"
+#include "image.hpp"
+#include <png.h>
 #include <zlib.h>
 #include <string>
 
@@ -17,24 +18,37 @@ static void write_bytes(png_structp png, png_bytep src, size_t n) {
     out.insert(out.end(), src, src + n);
 }
 
-extern "C" long long encode_native(const char* preset, const char* path,
+extern "C" long long encode_native(const char* preset, const ImageView* image,
     const unsigned char** data, size_t* size, void** owner) try {
-    const auto source = load(path);
-    auto im = decode(source, false, true);
+    const auto& im = *image;
+    const size_t stride = im.pixels.size / im.height;
+    std::vector<png_bytep> rows;
+    for (unsigned y = 0; y < im.height; ++y)
+        rows.push_back(const_cast<png_bytep>(im.pixels.data + y * stride));
+    png_color_16 key{};
+    if (im.color != Palette && im.transparency.size) {
+        auto value = [&](unsigned index) {
+            return (im.transparency.data[index] << 8) | im.transparency.data[index + 1];
+        };
+        if (im.color == Gray) key.gray = value(0);
+        else { key.red = value(0); key.green = value(2); key.blue = value(4); }
+    }
     int level = std::stoi(preset);
     auto start = Clock::now();
     Bytes output;
     auto png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
     auto info = png_create_info_struct(png);
     png_set_write_fn(png, &output, write_bytes, nullptr);
-    png_set_IHDR(png, info, im.width, im.height, im.depth, im.type, PNG_INTERLACE_NONE, 0, 0);
-    if (!im.palette.empty()) png_set_PLTE(png, info, im.palette.data(), im.palette.size());
-    if (!im.alpha.empty()) png_set_tRNS(png, info, im.alpha.data(), im.alpha.size(), nullptr);
-    if (im.has_key) png_set_tRNS(png, info, nullptr, 0, &im.key);
+    png_set_IHDR(png, info, im.width, im.height, im.depth, im.color, PNG_INTERLACE_NONE, 0, 0);
+    if (im.palette.size)
+        png_set_PLTE(png, info, reinterpret_cast<png_const_colorp>(im.palette.data), im.palette.size / 3);
+    if (im.color == Palette && im.transparency.size)
+        png_set_tRNS(png, info, im.transparency.data, im.transparency.size, nullptr);
+    if (im.color != Palette && im.transparency.size) png_set_tRNS(png, info, nullptr, 0, &key);
     png_set_compression_level(png, level);
     png_set_filter(png, 0, PNG_ALL_FILTERS);
     png_write_info(png, info);
-    png_write_image(png, im.rows.data());
+    png_write_image(png, rows.data());
     png_write_end(png, info);
     auto ns = elapsed(start);
     png_destroy_write_struct(&png, &info);

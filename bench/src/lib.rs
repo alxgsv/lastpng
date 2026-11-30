@@ -10,6 +10,7 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+mod native;
 mod verify;
 
 // Preserve the wire representation of tRNS, including 16-bit keys for low-depth inputs.
@@ -31,21 +32,33 @@ pub struct Prepared {
     raw: Vec<u8>,
     palette: Option<Vec<u8>>,
     trns: Option<Vec<u8>>,
+    source_color: png::ColorType,
+    source_depth: png::BitDepth,
 }
 
 fn prepare(source: &Path) -> Result<Prepared> {
     let input = fs::read(source)?;
+    decode(&input, png::Transformations::IDENTITY)
+}
+
+fn decode(input: &[u8], transformations: png::Transformations) -> Result<Prepared> {
     let mut decoder = png::Decoder::new(Cursor::new(&input));
     decoder.set_limits(png::Limits { bytes: 512 << 20 });
+    decoder.set_transformations(transformations);
     let mut reader = decoder.read_info()?;
+    let source_color = reader.info().color_type;
+    let source_depth = reader.info().bit_depth;
     let mut raw = vec![0; reader.output_buffer_size().ok_or("invalid dimensions")?];
     let frame = reader.next_frame(&mut raw)?;
+    reader.finish()?;
     raw.truncate(frame.buffer_size());
     Ok(Prepared {
         frame,
         raw,
-        palette: chunk(&input, b"PLTE").map(<[u8]>::to_vec),
-        trns: chunk(&input, b"tRNS").map(<[u8]>::to_vec),
+        palette: chunk(input, b"PLTE").map(<[u8]>::to_vec),
+        trns: chunk(input, b"tRNS").map(<[u8]>::to_vec),
+        source_color,
+        source_depth,
     })
 }
 

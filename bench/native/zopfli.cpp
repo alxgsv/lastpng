@@ -1,18 +1,14 @@
 #include <zopflipng_lib.h>
-#include <chrono>
-#include <fstream>
-#include <iostream>
-#include <iterator>
+#include "image.hpp"
+#include <string>
 
 extern "C" const char* encoder_version(const char*) {
     return BENCH_ZOPFLI_VERSION " git " BENCH_ZOPFLI_COMMIT;
 }
 
-extern "C" long long encode_native(const char* preset, const char* path,
+extern "C" long long encode_native(const char* preset, const ImageView* source,
     const unsigned char** data, size_t* size, void** owner) try {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return -1;
-    std::vector<unsigned char> input(std::istreambuf_iterator<char>(in), {}), output;
+    Bytes input(source->encoded.data, source->encoded.data + source->encoded.size), output;
     ZopfliPNGOptions opts;
     opts.lossy_transparent = true;
     opts.lossy_8bit = false;
