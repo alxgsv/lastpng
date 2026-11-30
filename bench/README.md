@@ -101,6 +101,12 @@ uv run --project bench --locked --extra plot bench/plot.py bench/full-arm64.sqli
 
 `--encoder name` includes all its current presets; `name:1,2,3` selects individual presets.
 Omit `--encoder` to include all libraries and their current presets in the database.
+Add `--linear` for a linear time axis starting at zero; the default is logarithmic.
+This option does not affect `--speed`.
+Add `--speed` to plot encoding speed in MPx/s instead of time. Each point is total
+megapixels divided by total encoding seconds. Thin horizontal bars with end caps show
+the p10–p90 range of individual image speeds, with equal weight per image and linear
+percentile interpolation. The aggregate speed can fall outside that range.
 Retired presets are excluded unless explicitly selected. Every point uses the same image set,
 with total encoding time on a logarithmic axis and total encoded size in MB on a linear axis.
 The size axis starts at zero only when the space below the smallest value occupies at most

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import math
 from pathlib import Path
 import sqlite3
+from statistics import quantiles
 
 
 @dataclass(frozen=True)
@@ -12,6 +13,9 @@ class Point:
     preset: str
     seconds: float
     megabytes: float
+    mpx_per_second: float | None = None
+    p10: float | None = None
+    p90: float | None = None
 
 
 @dataclass(frozen=True)
@@ -38,7 +42,7 @@ def parse_selectors(values):
     return selected
 
 
-def load_comparison(database, selectors):
+def load_comparison(database, selectors, speed=False):
     selected = parse_selectors(selectors)
     with sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True) as db:
         db.execute('BEGIN')
@@ -69,21 +73,42 @@ def load_comparison(database, selectors):
         _, operating_system, architecture, cpu = environments.pop()
         ids = [row[0] for row in series]
         placeholders = ','.join('?' for _ in ids)
-        totals = db.execute(f'''WITH shared AS (
+        shared_sql = f'''WITH shared AS (
                 SELECT path FROM measurements
                 WHERE series_id IN ({placeholders}) AND status='ok' AND encode_ns>0 AND png_bytes>0
                 GROUP BY path HAVING count(*)=?
-            )
+            )'''
+        parameters = (*ids, len(ids), *ids)
+        totals = db.execute(shared_sql + f'''
             SELECT series_id,count(*),sum(encode_ns),sum(png_bytes)
             FROM measurements JOIN shared USING(path)
-            WHERE series_id IN ({placeholders}) GROUP BY series_id''', (*ids, len(ids), *ids)).fetchall()
+            WHERE series_id IN ({placeholders}) GROUP BY series_id''', parameters).fetchall()
+        speeds = {}
+        if speed and totals:
+            samples = {series_id: [] for series_id in ids}
+            for series_id, pixels, ns in db.execute(shared_sql + f'''
+                    SELECT m.series_id,i.width*i.height,m.encode_ns
+                    FROM measurements m JOIN shared ON shared.path=m.path
+                    JOIN benchmark_series s ON s.id=m.series_id
+                    JOIN images i ON i.corpus=s.corpus AND i.path=m.path
+                    WHERE m.series_id IN ({placeholders})''', parameters):
+                samples[series_id].append((pixels, ns))
+            for series_id, count, ns, _ in totals:
+                values = samples[series_id]
+                if len(values) != count or any(pixels is None or pixels <= 0 for pixels, _ in values):
+                    raise ValueError('speed mode requires image dimensions for every shared sample')
+                rates = [pixels * 1000 / elapsed for pixels, elapsed in values]
+                percentiles = quantiles(rates, n=10, method='inclusive') if count > 1 else rates * 9
+                speeds[series_id] = (sum(pixels for pixels, _ in values) * 1000 / ns,
+                                    percentiles[0], percentiles[-1])
     if not totals:
         raise ValueError('selected presets have no shared successful samples')
     counts = {row[1] for row in totals}
     if len(totals) != len(series) or len(counts) != 1:
         raise ValueError('selected presets do not have one common sample set')
     aggregate = {row[0]: row[2:] for row in totals}
-    points = [Point(row[5], row[6], aggregate[row[0]][0] / 1e9, aggregate[row[0]][1] / 1e6)
+    points = [Point(row[5], row[6], aggregate[row[0]][0] / 1e9, aggregate[row[0]][1] / 1e6,
+                    *speeds.get(row[0], (None, None, None)))
               for row in series]
     return Comparison(points, counts.pop(), cpu, f'{operating_system}/{architecture}')
 
@@ -96,16 +121,17 @@ def size_limits(sizes):
     return lower, upper
 
 
-def place_labels(fig, ax, groups, colors):
+def place_labels(fig, ax, groups, colors, speed=False):
     from matplotlib.path import Path as PlotPath
     from matplotlib.transforms import Bbox
 
     fig.canvas.draw()
     renderer = fig.canvas.get_renderer()
     bounds = ax.bbox
-    vertices = {encoder: ax.transData.transform([(p.seconds, p.megabytes) for p in points])
+    xvalue = lambda point: point.mpx_per_second if speed else point.seconds
+    vertices = {encoder: ax.transData.transform([(xvalue(p), p.megabytes) for p in points])
                 for encoder, points in groups.items()}
-    curves = [PlotPath(points) for points in vertices.values() if len(points) > 1]
+    curves = [] if speed else [PlotPath(points) for points in vertices.values() if len(points) > 1]
     occupied = [Bbox.from_bounds(x - 6, y - 6, 12, 12) for points in vertices.values() for x, y in points]
 
     def available(box):
@@ -175,31 +201,39 @@ def place_labels(fig, ax, groups, colors):
             raise ValueError(f'cannot place the {encoder} title without overlap; select fewer presets')
 
     for encoder, points in groups.items():
-        for point in points:
-            label = ax.annotate(point.preset, (point.seconds, point.megabytes), xytext=(0, 0),
+        for index, point in enumerate(points):
+            label = ax.annotate(point.preset, (xvalue(point), point.megabytes), xytext=(0, 0),
                                 textcoords='offset points', ha='center', va='center',
-                                fontsize=10.3, color=colors[encoder],
+                                fontsize=11, color=colors[encoder],
                                 bbox=dict(boxstyle='round,pad=.04', fc='white', ec='none', alpha=.94))
+            best = None
             for radius in (12, 17, 23, 31, 42, 55, 72):
-                for angle in (90, -90, 45, -45, 135, -135, 0, 180):
+                for angle in (90, -90, 45, -45, 135, -135, 0, 180, *range(-180, 180, 15)):
                     radians = math.radians(angle)
                     offset = (radius * math.cos(radians), radius * math.sin(radians))
                     label.set_position(offset)
                     box = label.get_window_extent(renderer).padded(2)
-                    if available(box):
+                    center = ((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2)
+                    distances = [sum((a - b) ** 2 for a, b in zip(center, position))
+                                 for position in vertices[encoder]]
+                    overlap = sum(intersection.width * intersection.height for other in occupied
+                                  if (intersection := Bbox.intersection(box, other)) is not None)
+                    outside = not (bounds.contains(*box.min) and bounds.contains(*box.max))
+                    score = (outside, distances[index] > min(distances) + 1e-6, overlap, radius)
+                    if best is None or score < best[0]:
+                        best = (score, offset, box)
+                    if distances[index] <= min(distances) + 1e-6 and available(box):
                         occupied.append(box)
                         break
                 else:
                     continue
                 break
             else:
-                raise ValueError(f'cannot place {encoder} {point.preset} without overlap; select fewer presets')
-            if radius > 17:
-                ax.annotate('', (point.seconds, point.megabytes), xytext=offset, textcoords='offset points',
-                            arrowprops=dict(arrowstyle='-', color=colors[encoder], lw=.45, shrinkA=4, shrinkB=4))
+                label.set_position(best[1])
+                occupied.append(best[2])
 
 
-def render(comparison, output, database_name):
+def render(comparison, output, database_name, speed=False, linear=False):
     import matplotlib
     matplotlib.use('Agg')
     from matplotlib import pyplot as plt
@@ -215,22 +249,30 @@ def render(comparison, output, database_name):
     fig.subplots_adjust(left=.085, right=.977, bottom=.14, top=.865)
     png_encoders = {'lastpng', 'png-zlib', 'png-ng', 'rust-png', 'oxipng', 'zopflipng'}
     prefix = 'PNG' if all(p.encoder in png_encoders for p in comparison.points) else 'Shared samples:'
-    title = f'{prefix} size and encoding time'
+    title = f'{prefix} size and encoding {"speed" if speed else "time"}'
     fig.text(.085, .94, title, fontsize=24,
              weight='bold', color='#172b3b')
     fig.text(.085, .897, f'{comparison.cpu}   ·   {comparison.platform}   ·   '
              f'{comparison.images:,} shared images   ·   {len(comparison.points)} presets',
              fontsize=12, color='#4d5c66')
-    times = [point.seconds for point in comparison.points]
-    xlimits = (min(times) / 1.45, max(times) * 1.5)
-    ax.set(xscale='log', xlim=xlimits, ylim=size_limits([p.megabytes for p in comparison.points]),
-           xlabel='Total encoding time (seconds, log scale)', ylabel='Total encoded size (MB)')
-    ax.xaxis.set_major_locator(LogLocator(base=10))
-    ax.xaxis.set_minor_locator(LogLocator(base=10, subs=range(2, 10)))
+    xvalue = lambda point: point.mpx_per_second if speed else point.seconds
+    times = ([value for p in comparison.points for value in (p.mpx_per_second, p.p10, p.p90)]
+             if speed else [p.seconds for p in comparison.points])
+    logarithmic = speed or not linear
+    xlimits = (min(times) / 1.45, max(times) * 1.5) if logarithmic else (0, max(times) * 1.08)
+    ax.set(xscale='log' if logarithmic else 'linear', xlim=xlimits,
+           ylim=size_limits([p.megabytes for p in comparison.points]),
+           xlabel=('Encoding speed (MPx/s, log scale)' if speed else
+                   'Total encoding time (seconds)' if linear else 'Total encoding time (seconds, log scale)'),
+           ylabel='Total encoded size (MB)')
+    if logarithmic:
+        ax.xaxis.set_major_locator(LogLocator(base=10))
+        ax.xaxis.set_minor_locator(LogLocator(base=10, subs=range(2, 10)))
     ax.xaxis.set_major_formatter(FuncFormatter(lambda value, _: f'{value:,.6g}'))
-    minor_labels = (2, 3, 5) if math.log10(xlimits[1] / xlimits[0]) < 1 else (3,)
-    ax.xaxis.set_minor_formatter(FuncFormatter(lambda value, _: f'{value:,.6g}' if
-        any(math.isclose(value / 10 ** math.floor(math.log10(value)), digit) for digit in minor_labels) else ''))
+    if logarithmic:
+        minor_labels = (2, 3, 5) if math.log10(xlimits[1] / xlimits[0]) < 1 else (3,)
+        ax.xaxis.set_minor_formatter(FuncFormatter(lambda value, _: f'{value:,.6g}' if
+            any(math.isclose(value / 10 ** math.floor(math.log10(value)), digit) for digit in minor_labels) else ''))
     ax.yaxis.set_major_formatter(FuncFormatter(lambda value, _: f'{value:,.6g}'))
     ax.grid(axis='y', color='#dae1e7', linewidth=.55)
     ax.grid(axis='x', which='major', color='#bdc8d1', linewidth=.45)
@@ -238,11 +280,11 @@ def render(comparison, output, database_name):
     ax.set_axisbelow(True)
     ax.tick_params(which='both', length=0, pad=5)
     ax.spines[['top', 'right']].set_visible(False)
-    groups = {name: sorted((p for p in comparison.points if p.encoder == name), key=lambda p: p.seconds)
+    groups = {name: sorted((p for p in comparison.points if p.encoder == name), key=xvalue)
               for name in dict.fromkeys(p.encoder for p in comparison.points)}
     known = {'lastpng': '#005EA7', 'imagezero': '#7052AA', 'rust-png': '#00795D',
              'png-zlib': '#B03279', 'png-ng': '#727B26', 'oxipng': '#B24A0C', 'zopflipng': '#433A31',
-             'webp': '#C52B36'}
+             'webp': '#C52B36', 'avif-aom': '#008C99'}
     palette = iter(to_hex(color) for color in plt.get_cmap('tab20').colors)
     colors = {}
     for name in groups:
@@ -253,11 +295,17 @@ def render(comparison, output, database_name):
                 color = next(palette)
         colors[name] = color
         points = groups[name]
-        ax.plot([p.seconds for p in points], [p.megabytes for p in points],
-                color=color, linewidth=.25, marker='o', markersize=5.7, markeredgewidth=0, zorder=3)
-    fig.text(.085, .045, f'Same successful samples for every point   ·   Encoded file sizes   ·   {database_name}',
+        if speed:
+            for p in points:
+                ax.plot([p.p10, p.p90], [p.megabytes, p.megabytes], color=color,
+                        linewidth=.2, marker='|', markersize=5, markeredgewidth=.2, zorder=2)
+        ax.plot([xvalue(p) for p in points], [p.megabytes for p in points],
+                color=color, linewidth=.25, linestyle='none' if speed else '-',
+                marker='o', markersize=5.7, markeredgewidth=0, zorder=3)
+    spread = '   ·   Speed: total MPx / total seconds; bars: per-image p10–p90' if speed else ''
+    fig.text(.085, .045, f'Same successful samples for every point   ·   Encoded file sizes   ·   {database_name}{spread}',
              fontsize=10, color='#62717c')
-    place_labels(fig, ax, groups, colors)
+    place_labels(fig, ax, groups, colors, speed)
     output.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(output, dpi=175, facecolor='white', metadata={'Date': None} if output.suffix == '.svg' else None)
     plt.close(fig)
@@ -266,6 +314,8 @@ def render(comparison, output, database_name):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('database', type=Path)
+    parser.add_argument('--speed', action='store_true', help='plot MPx/s with per-image p10–p90 intervals')
+    parser.add_argument('--linear', action='store_true', help='use a linear time axis (does not affect --speed)')
     parser.add_argument('--encoder', nargs='+', action='extend', default=[], metavar='NAME[:PRESET,...]',
                         help='encoders and optional presets; default: all current presets in the database')
     parser.add_argument('-o', '--output', type=Path, required=True, metavar='FILE.svg|FILE.png',
@@ -274,8 +324,8 @@ def main():
     if args.output.suffix not in ('.svg', '.png'):
         parser.error('--output must end in .svg or .png')
     try:
-        comparison = load_comparison(args.database, args.encoder)
-        render(comparison, args.output, args.database.name)
+        comparison = load_comparison(args.database, args.encoder, args.speed)
+        render(comparison, args.output, args.database.name, args.speed, args.linear)
     except (ValueError, sqlite3.Error) as error:
         parser.error(str(error))
     print(f'{comparison.images:,} shared images, {len(comparison.points)} presets -> {args.output}')
