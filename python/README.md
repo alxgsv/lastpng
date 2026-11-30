@@ -16,4 +16,19 @@ The default is 3. The plugin supports single images in modes `1`, `L`, `I;16`,
 `P`, `RGB`, `LA`, and `RGBA`. Platform wheels bundle the encoder. Building
 from source requires a Rust toolchain and a C compiler.
 
-[Supported Pillow versions and save options](https://github.com/homm/lastpng#pillow-plugin)
+To install from a repository checkout, run `python -m pip install ./python` from
+the repository root.
+
+The plugin reads pixel rows directly, so keep the image unchanged until `save()` returns.
+
+## Compatibility
+
+On CPython, the plugin supports Pillow versions 11.0.0, 11.1.0, 11.2.1, 11.3.0,
+12.0.0, 12.1.0, 12.1.1, 12.2.0, 12.3.0, and 13.0.0.
+
+## Save options
+
+Use `pnginfo` for text and ancillary chunks, and the usual `icc_profile`,
+`transparency`, `dpi`, and `exif` save options. When an ICC profile is supplied,
+LastPNG preserves the input color family. The plugin rejects IHDR, PLTE, tRNS,
+IDAT, IEND, bKGD, hIST, and sBIT in `pnginfo`, since LastPNG selects the output representation.

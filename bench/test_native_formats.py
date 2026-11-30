@@ -77,7 +77,7 @@ class NativeFormatTests(unittest.TestCase):
             cases.append((inexact16, inexact16))
         else:
             unsupported.append(inexact16)
-        changed = self.png(6, 8, bytes([12]) + rgba[1:], width=2)
+        changed = self.png(6, 8, rgba[:4] + bytes([253]) + rgba[5:], width=2)
         different_shape = self.png(6, 8, rgba + rgba[:4], width=3)
         for preset in presets:
             for path, reference in cases:
@@ -103,6 +103,23 @@ class NativeFormatTests(unittest.TestCase):
 
     def test_webp_native_channels_and_unsupported_samples(self):
         self.check_encoder('webp', ('0', '9'))
+
+    def test_webp_allows_hidden_rgb_changes_but_rejects_visible_rgb_and_alpha_changes(self):
+        library = self.ffi.dlopen(str(benchmark.BIN / f'webp.{benchmark.LIB_EXT}'))
+        codec = benchmark.NativeAdapter(self.ffi, self.rust, library, 'webp')
+        pixels = bytes([11, 22, 33, 0, 254, 127, 1, 123])
+        source = self.png(6, 8, pixels, width=2)
+        hidden = self.png(6, 8, bytes([99, 88, 77, 0]) + pixels[4:], width=2)
+        changed = [self.png(6, 8, pixels[:4] + bytes([253]) + pixels[5:], width=2),
+                   self.png(6, 8, pixels[:3] + bytes([1]) + pixels[4:], width=2),
+                   self.png(6, 8, pixels[:7] + bytes([124]), width=2)]
+        for preset in map(str, range(10)):
+            with self.subTest(preset=preset):
+                _, data = codec.encode(preset, source)
+                self.assertEqual(codec.verify(source, data), 0)
+                self.assertEqual(codec.verify(hidden, data), 0)
+                for reference in changed:
+                    self.assertLess(codec.verify(reference, data), 0)
 
     def test_avif_native_grayscale_and_rgb(self):
         self.check_encoder('avif-aom', ('6',))

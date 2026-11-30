@@ -37,10 +37,12 @@ Rebuild after moving the checkout.
 | oxipng | 0–6 | Hidden-color optimization enabled |
 | zopflipng | default, 5 | Default: 15 iterations on small images, 5 on large; preset 5: always 5. Lossy transparent enabled; lossy 8-bit disabled |
 | imagezero | default | Opaque RGB/RGBA8 only; dimensions ≤16,384 |
-| webp | 0–9 | Lossless `cwebp -z N -exact`; dimensions ≤16,383 |
+| webp | 0–9 | Lossless `cwebp -z N`; dimensions ≤16,383 |
 | avif-aom | 0–8; explicit 9–10 | Lossless AOM; 0 slowest. Reversible YCgCo-Re for RGB, monochrome for grayscale; dimensions ≤65,536 |
 | jxl | 1–10; explicit 11 | Lossless JPEG XL; higher effort is slower; supports 16-bit samples |
 | qoi | default | Fewer than 400 million pixels |
+
+`avif-aom` uses reversible YCgCo-Re (8-bit RGB → 10-bit 4:4:4) because an eight-image, single-threaded pilot at speed 6 produced 14.8% smaller output than GBR, with slower encoding. Stock `avifenc --lossless` defaults to GBR/identity and speed 6. Here, `--encoder avif-aom` selects speeds 0–8 by default. [avifenc defaults](https://github.com/AOMediaCodec/libavif/blob/main/apps/avifenc.c).
 
 Filter images with `--min-pixels` or `--raw-bytes-below`. Input conversion and eligibility follow the policy below.
 
@@ -65,7 +67,7 @@ Fully opaque alpha may be removed for non-PNG codecs. Preparation preserves 16-b
 
 ## Measurement and resume
 
-Timing includes encoder setup, internal transformations, compression and output allocation. Input reading, preparation and verification are excluded; **ZopfliPNG also times PNG decoding**. Every attempt is pixel-verified: dimensions and alpha must match; RGB must match at nonzero alpha for PNG, everywhere for other formats.
+Timing includes encoder setup, internal transformations, compression and output allocation. Input reading, preparation and verification are excluded; **ZopfliPNG also times PNG decoding**. Every attempt is pixel-verified: dimensions and alpha must match; RGB must match at nonzero alpha for PNG and WebP, everywhere for other formats.
 
 By default, inputs ≤2 MB of packed pixels get two attempts; larger inputs get one (`--repeats`, `--repeat-max-mb`). The fastest verified attempt supplies both time and size.
 

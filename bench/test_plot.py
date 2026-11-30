@@ -36,7 +36,7 @@ class PlotTests(unittest.TestCase):
         table = plot.tradeoff_table(comparison)
         lines = [line for line in table.splitlines() if line.startswith('|')]
         cells = [[cell.strip() for cell in line.split('|')[1:-1]] for line in lines]
-        self.assertEqual(cells[0], ['Encoder', 'Preset', 'Seconds', 'MB'])
+        self.assertEqual(cells[0], ['Encoder', 'Preset', 'Encode (s)', 'MB'])
         self.assertEqual(cells[2:], [['a', '1', '1.00', '100'], ['c', '3', '4.00', '98']])
         separators = [[i for i, character in enumerate(line) if character == '|'] for line in lines]
         self.assertTrue(all(positions == separators[0] for positions in separators))

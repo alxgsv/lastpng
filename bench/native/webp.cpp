@@ -20,7 +20,6 @@ extern "C" long long encode_native(const char* preset, const ImageView* source,
     WebPPicture picture;
     if (!WebPConfigInit(&config) || !WebPConfigLosslessPreset(&config, preset[0] - '0') ||
         !WebPPictureInit(&picture)) return -1;
-    config.exact = 1;
     picture.use_argb = 1;
     picture.width = image.width;
     picture.height = image.height;
@@ -54,7 +53,12 @@ extern "C" long long verify_native(const ImageView* source, const unsigned char*
         features.height != int(image.height)) return -1;
     Bytes actual(image.pixels.size);
     if (!WebPDecodeRGBAInto(data, size, actual.data(), actual.size(), image.width * 4)) return -1;
-    return std::memcmp(actual.data(), image.pixels.data, actual.size()) == 0 ? 0 : -1;
+    for (size_t offset = 0; offset < actual.size(); offset += 4) {
+        const auto* expected = image.pixels.data + offset;
+        const auto* pixel = actual.data() + offset;
+        if (pixel[3] != expected[3] || (expected[3] && std::memcmp(pixel, expected, 3))) return -1;
+    }
+    return 0;
 } catch (const std::exception&) {
     return -1;
 }

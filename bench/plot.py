@@ -315,7 +315,7 @@ def tradeoff_table(comparison):
         'Pareto frontier on the shared samples; minimum saving: 1% per doubling of total encode time.',
         'All values use total time and encoded size, including with `--speed`.', '',
     ]
-    rows = [('Encoder', 'Preset', 'Seconds', 'MB')]
+    rows = [('Encoder', 'Preset', 'Encode (s)', 'MB')]
     best_size = math.inf
     retained = None
     for point in sorted(comparison.points, key=lambda p: (p.seconds, p.megabytes)):
