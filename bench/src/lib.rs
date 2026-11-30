@@ -10,6 +10,8 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+mod verify;
+
 // Preserve the wire representation of tRNS, including 16-bit keys for low-depth inputs.
 fn chunk<'a>(mut png: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
     png = png.get(8..)?;
@@ -86,19 +88,21 @@ fn encode(encoder: &str, preset: &str, image: &mut Prepared) -> Result<(i64, Vec
             elapsed = start.elapsed();
         }
         "rust-png" => {
-            let preset = match preset {
-                "fastest" => png::Compression::Fastest,
-                "fast" => png::Compression::Fast,
-                "balanced" => png::Compression::Balanced,
-                "high" => png::Compression::High,
-                _ => return Err("unknown png preset".into()),
-            };
             let start = Instant::now();
             let mut buf = Vec::new();
             let mut enc = png::Encoder::new(&mut buf, w, h);
             enc.set_color(frame.color_type);
             enc.set_depth(frame.bit_depth);
-            enc.set_compression(preset);
+            match preset {
+                "fastest" => enc.set_compression(png::Compression::Fastest),
+                "fast" => enc.set_compression(png::Compression::Fast),
+                "balanced" => enc.set_compression(png::Compression::Balanced),
+                "high" => enc.set_compression(png::Compression::High),
+                "1" | "2" | "3" | "4" | "5" | "7" | "8" => {
+                    enc.set_deflate_compression(png::DeflateCompression::Level(preset.parse()?));
+                }
+                _ => return Err("unknown png preset".into()),
+            }
             if let Some(p) = palette {
                 enc.set_palette(p);
             }
@@ -178,6 +182,16 @@ unsafe fn read_source(source: *const c_char) -> Result<Prepared> {
 
 // Safety for the exports below: C strings must be terminated, output slots
 // writable, and the error buffer nonempty. Handles belong to one worker.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn encoder_version(encoder: *const c_char) -> *const c_char {
+    match unsafe { CStr::from_ptr(encoder) }.to_bytes() {
+        b"rust-png" => concat!(env!("BENCH_PNG_VERSION"), "\0").as_ptr().cast(),
+        b"oxipng" => concat!(env!("BENCH_OXIPNG_VERSION"), "\0").as_ptr().cast(),
+        b"lastpng" => concat!(env!("BENCH_LASTPNG_VERSION"), "\0").as_ptr().cast(),
+        _ => std::ptr::null(),
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn encode_png(
     encoder: *const c_char,

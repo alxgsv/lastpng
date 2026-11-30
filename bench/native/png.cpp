@@ -1,11 +1,24 @@
 #include "png_read.hpp"
+#include <zlib.h>
+#include <string>
+
+extern "C" const char* encoder_version(const char*) {
+    static const std::string version = std::string(png_get_libpng_ver(nullptr)) + " + " +
+#ifdef ZLIBNG_VERSION
+        ZLIBNG_VERSION;
+#else
+        zlibVersion();
+#endif
+    return version.c_str();
+}
 
 static void write_bytes(png_structp png, png_bytep src, size_t n) {
     auto& out = *static_cast<Bytes*>(png_get_io_ptr(png));
     out.insert(out.end(), src, src + n);
 }
 
-extern "C" long long encode_native(const char* preset, const char* path, const char* dest) try {
+extern "C" long long encode_native(const char* preset, const char* path,
+    const unsigned char** data, size_t* size, void** owner) try {
     const auto source = load(path);
     auto im = decode(source, false, true);
     int level = std::stoi(preset);
@@ -25,10 +38,15 @@ extern "C" long long encode_native(const char* preset, const char* path, const c
     png_write_end(png, info);
     auto ns = elapsed(start);
     png_destroy_write_struct(&png, &info);
-    std::ofstream file(dest, std::ios::binary);
-    file.write(reinterpret_cast<const char*>(output.data()), output.size());
-    file.close();
-    return file ? ns : -1;
+    auto* buffer = new Bytes(std::move(output));
+    *data = buffer->data();
+    *size = buffer->size();
+    *owner = buffer;
+    return ns;
 } catch (const std::exception&) {
     return -1;
+}
+
+extern "C" void free_native(void* owner) {
+    delete static_cast<Bytes*>(owner);
 }

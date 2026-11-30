@@ -11,12 +11,13 @@ import signal
 import sqlite3
 import struct
 import subprocess
-import tempfile
+import sys
 import threading
 from time import monotonic
 import zlib
 from cffi import FFI
 from tqdm import tqdm
+from zlib_ng import zlib_ng
 
 HERE = Path(__file__).resolve().parent
 CORPUS = HERE.parent / "corpus"
@@ -24,13 +25,147 @@ BIN = Path(os.environ.get("LASTPNG_BENCH_BIN", HERE / ".build/bin"))
 LINUX = platform.system() == "Linux"
 LIB_EXT = "so" if LINUX else "dylib"
 PRESETS = {
-    "png-zlib": ("1", "6", "9"),
-    "png-ng": ("1", "6", "9"),
-    "rust-png": ("fastest", "fast", "balanced", "high"),
+    "png-zlib": tuple(map(str, range(1, 10))),
+    "png-ng": tuple(map(str, range(1, 10))),
+    "rust-png": ("fastest", "fast", "1", "2", "3", "4", "5", "balanced", "7", "8", "high"),
     "oxipng": tuple(map(str, range(7))),
     "zopflipng": ("default", "5"),
     "lastpng": ("1", "2", "3", "4", "5", "6"),
 }
+
+SERIES_KEY = ("corpus", "os", "arch", "encoder", "preset")
+SERIES_SETTINGS = ("cpu", "workers", "repeats", "repeat_max_mb", "version", "boundary")
+SERIES_COLUMNS = (*SERIES_KEY, *SERIES_SETTINGS, "rustc")
+SERIES_SCHEMA = """CREATE TABLE benchmark_series(
+    id INTEGER PRIMARY KEY, corpus TEXT NOT NULL, os TEXT NOT NULL, arch TEXT NOT NULL,
+    encoder TEXT NOT NULL, preset TEXT NOT NULL, cpu TEXT, workers INTEGER, repeats INTEGER,
+    repeat_max_mb INTEGER, version TEXT, boundary TEXT, rustc TEXT,
+    UNIQUE(corpus,os,arch,encoder,preset))"""
+MEASUREMENTS_SCHEMA = """CREATE TABLE measurements(
+    path TEXT NOT NULL, series_id INTEGER NOT NULL REFERENCES benchmark_series(id),
+    attempts INTEGER, status TEXT, error TEXT, encode_ns INTEGER,
+    png_bytes INTEGER, idat_bytes INTEGER, color INTEGER, depth INTEGER, adam7 INTEGER,
+    filters_zcompressed BLOB, PRIMARY KEY(path,series_id))"""
+
+
+def read_series(db):
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "benchmark_series" in tables:
+        cursor = db.execute("SELECT id," + ",".join(SERIES_COLUMNS) + " FROM benchmark_series")
+    elif "run" in tables:
+        overrides = "repeat_overrides" in tables
+        repeats = "coalesce(o.repeats,r.repeats)" if overrides else "r.repeats"
+        join = "LEFT JOIN repeat_overrides o USING(path,encoder,preset)" if overrides else ""
+        cursor = db.execute(f"""SELECT DISTINCT r.corpus,
+            CASE WHEN r.os LIKE 'Linux %' THEN 'linux' ELSE 'darwin' END AS os,
+            r.arch,m.encoder,m.preset,
+            r.cpu,m.workers,{repeats} AS repeats,r.repeat_max_mb,
+            p.version,p.boundary,r.rustc FROM measurements m {join}
+            CROSS JOIN run r JOIN profiles p ON p.encoder=m.encoder""")
+    elif tables:
+        raise ValueError("existing database does not contain benchmark series or a legacy run")
+    else:
+        return {}
+    names = [c[0] for c in cursor.description]
+    grouped = {}
+    for values in cursor:
+        row = dict(zip(names, values))
+        key = tuple(row[k] for k in SERIES_KEY)
+        grouped.setdefault(key, []).append(row)
+    conflicts = []
+    for key, rows in grouped.items():
+        differences = [f"{field}={sorted({r[field] for r in rows}, key=repr)!r}"
+                       for field in SERIES_SETTINGS if len({r[field] for r in rows}) > 1]
+        if differences:
+            conflicts.append(f"{key}: " + ", ".join(differences))
+    if conflicts:
+        raise ValueError("cannot migrate conflicting historical series:\n" + "\n".join(conflicts))
+    return {key: rows[0] for key, rows in grouped.items()}
+
+
+def check_series(saved, selected):
+    conflicts = []
+    warnings = []
+    for row in selected:
+        key = tuple(row[k] for k in SERIES_KEY)
+        if key not in saved:
+            continue
+        differences = []
+        flags = []
+        for field in SERIES_SETTINGS:
+            previous = saved[key][field]
+            if previous != row[field]:
+                if field == "version":
+                    warnings.append(f"warning: Series: {key}:\n"
+                                    f"    version: saved {previous!r}, loaded {row[field]!r}")
+                    continue
+                differences.append(f"{field}: saved {previous!r}, requested {row[field]!r}")
+                if field in ("workers", "repeats", "repeat_max_mb") and previous is not None:
+                    flags.append(f"--{field.replace('_', '-')} {previous}")
+        if differences:
+            remedy = f"resume with {' '.join(flags)} if the other conditions match or use --overwrite" if flags else "use --overwrite"
+            conflicts.append(f"Series: {key}:\n    " + "\n    ".join([*differences, remedy]))
+    if conflicts:
+        raise ValueError("incompatible benchmark series:\n" + "\n\n".join(conflicts))
+    return warnings
+
+
+def migrate_series(db):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='benchmark_series'").fetchone():
+        return
+    saved = read_series(db)
+    migrate_filters(db)
+    migrate_attempts(db)
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute(SERIES_SCHEMA)
+        db.executemany("INSERT INTO benchmark_series (" + ",".join(SERIES_COLUMNS) + ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (tuple(row[k] for k in SERIES_COLUMNS) for row in saved.values()))
+        db.execute("ALTER TABLE measurements RENAME TO old_measurements")
+        db.execute(MEASUREMENTS_SCHEMA)
+        db.execute("""INSERT INTO measurements
+            SELECT m.path,s.id,m.attempts,m.status,m.error,m.encode_ns,
+                m.png_bytes,m.idat_bytes,m.color,m.depth,m.adam7,m.filters_zcompressed
+            FROM old_measurements m CROSS JOIN run r
+            JOIN benchmark_series s ON s.corpus=r.corpus
+                AND s.os=CASE WHEN r.os LIKE 'Linux %' THEN 'linux' ELSE 'darwin' END AND s.arch=r.arch
+                AND s.encoder=m.encoder AND s.preset=m.preset""")
+        if db.execute("SELECT count(*) FROM measurements").fetchone() != db.execute(
+                "SELECT count(*) FROM old_measurements").fetchone():
+            raise ValueError("migration could not assign every measurement to a series")
+        db.execute("DROP TABLE old_measurements")
+        db.execute("ALTER TABLE images RENAME TO old_images")
+        db.execute("""CREATE TABLE images(corpus TEXT, path TEXT, category TEXT, bytes INTEGER,
+            width INTEGER, height INTEGER, color INTEGER, depth INTEGER, adam7 INTEGER,
+            PRIMARY KEY(corpus,path))""")
+        db.execute("INSERT INTO images SELECT r.corpus,i.* FROM old_images i CROSS JOIN run r")
+        db.execute("DROP TABLE old_images")
+        db.execute("DROP TABLE IF EXISTS repeat_overrides")
+        db.execute("DROP TABLE run")
+        db.execute("DROP TABLE profiles")
+
+
+def prepare_series(db, selected, overwrite):
+    saved = read_series(db)
+    if not overwrite:
+        for warning in check_series(saved, selected):
+            print(warning, file=sys.stderr)
+    ids = {}
+    with db:
+        for row in selected:
+            key = tuple(row[k] for k in SERIES_KEY)
+            existing = saved.get(key)
+            if existing:
+                series_id = existing["id"]
+                if overwrite:
+                    db.execute("DELETE FROM measurements WHERE series_id=?", (series_id,))
+                    db.execute("UPDATE benchmark_series SET " + ",".join(f"{k}=?" for k in SERIES_COLUMNS)
+                               + " WHERE id=?", (*[row[k] for k in SERIES_COLUMNS], series_id))
+            else:
+                series_id = db.execute("INSERT INTO benchmark_series (" + ",".join(SERIES_COLUMNS) + ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                                       tuple(row[k] for k in SERIES_COLUMNS)).lastrowid
+            ids[row["encoder"], row["preset"]] = series_id
+    return ids
 
 
 def pixel_bytes(row):
@@ -39,14 +174,32 @@ def pixel_bytes(row):
     return row_bytes * row["height"]
 
 
-def save_observation(db, result, workers):
-    # Keep completion bookkeeping separate from the winning observation.
-    db.execute("INSERT OR REPLACE INTO attempts VALUES (?,?,?,?,?)", (*result[:4], result[5]))
-    previous = db.execute("SELECT status,encode_ns,repeat FROM measurements WHERE path=? AND encoder=? AND preset=?",
-                          result[:3]).fetchone()
-    if (previous is None or previous[0] != "ok" or
-            (result[4] == "ok" and (result[6], result[3]) < (previous[1], previous[2]))):
-        db.execute("INSERT OR REPLACE INTO measurements VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (*result, workers))
+def migrate_filters(db):
+    columns = {row[1] for row in db.execute("PRAGMA table_info(measurements)")}
+    if "filters" not in columns:
+        return
+    db.create_function("compress_filters", 1, lambda data: zlib_ng.compress(data, 5))
+    try:
+        with db:
+            db.execute("UPDATE measurements SET filters=compress_filters(filters) WHERE filters IS NOT NULL")
+            db.execute("ALTER TABLE measurements RENAME COLUMN filters TO filters_zcompressed")
+    finally:
+        db.create_function("compress_filters", 1, None)
+
+
+def migrate_attempts(db):
+    columns = {row[1] for row in db.execute("PRAGMA table_info(measurements)")}
+    if "repeat" not in columns:
+        return
+    with db:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attempts'").fetchone():
+            db.execute("""UPDATE measurements SET repeat=NULLIF((
+                SELECT count(*) FROM attempts a WHERE a.path=measurements.path
+                AND a.encoder=measurements.encoder AND a.preset=measurements.preset),0)""")
+            db.execute("DROP TABLE attempts")
+        else:
+            db.execute("UPDATE measurements SET repeat=NULL")
+        db.execute("ALTER TABLE measurements RENAME COLUMN repeat TO attempts")
 
 
 def structure(data, inflate=None):
@@ -77,17 +230,25 @@ def structure(data, inflate=None):
     return len(data), len(idat), color, depth, adam7, filters
 
 
-def run_one(job, verify_png, encode_png, inflate):
-    path, encoder, preset, repeat = job
+def run_one(job, verify_png, encode_png, stopped):
+    path, encoder, preset, attempts = job
     source = os.fsencode(CORPUS / path)
-    try:
-        encode_ns, data = encode_png(encoder, preset, source)
-        decode_ns = verify_png(source, data)
-        if decode_ns < 0:
-            raise ValueError("PNG decode or pixel verification failed")
-        return (*job, "ok", None, encode_ns, decode_ns, *structure(data, inflate))
-    except (ValueError, OSError, zlib.error, struct.error) as exc:
-        return (*job, "error", str(exc), *([None] * 8))
+    best = None
+    error = None
+    for _ in range(attempts):
+        if stopped():
+            return None
+        try:
+            encode_ns, data = encode_png(encoder, preset, source)
+            if verify_png(source, data) < 0:
+                raise ValueError("PNG decode or pixel verification failed")
+            if best is None or encode_ns < best[0]:
+                best = (encode_ns, data)
+        except (ValueError, OSError, zlib.error, struct.error) as exc:
+            error = str(exc)
+    if best is not None:
+        return (*job, "ok", None, *best)
+    return (*job, "error", error, *([None] * 7))
 
 
 def record_linkage(db, ffi, encoders):
@@ -141,13 +302,13 @@ def main():
     parser.add_argument("database", type=Path)
     parser.add_argument("--linkage-only", action="store_true", help="record libpng adapter dependencies without measuring images")
     parser.add_argument("--workers", type=int, choices=range(1, 11), default=4)
-    parser.add_argument("--repeats", type=int, help="attempts per input within the pixel-data limit (default: 2, or the saved count on resume)")
-    parser.add_argument("--repeat-max-mb", type=int, help="repeat inputs up to this many decimal MB of packed pixels (default: 2)")
+    parser.add_argument("--repeats", type=int, default=2, help="attempts per input within the pixel-data limit (default: 2)")
+    parser.add_argument("--repeat-max-mb", type=int, default=2, help="repeat inputs up to this many decimal MB of packed pixels (default: 2)")
     parser.add_argument("--min-pixels", type=int, default=0, help="minimum width times height (inclusive)")
     parser.add_argument("--raw-bytes-below", type=int, help="only measure inputs with fewer packed pixel bytes")
     parser.add_argument("--encoder", choices=PRESETS, nargs="+", action="extend", help="select one or more encoders (repeatable)")
     parser.add_argument("--preset", nargs="+", metavar="NAME", help="select matching presets of the chosen encoders")
-    parser.add_argument("--overwrite", action="store_true", help="clear and remeasure results for the selected files and encoders")
+    parser.add_argument("--overwrite", action="store_true", help="clear entire selected encoder/preset series before measuring")
     parser.add_argument("--resume", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     ffi = FFI()
@@ -160,23 +321,24 @@ def main():
                 void *prepare_reference(const char *);
                 void free_reference(void *);
                 long long verify_reference(const void *, const unsigned char *, size_t);""")
-    decoder = ffi.dlopen(str(BIN / f"libbenchverify.{LIB_EXT}"))
+    rust_path = Path(os.environ.get("CARGO_TARGET_DIR", HERE / "target")) / f"release/liblastpng_bench.{LIB_EXT}"
+    rust = ffi.dlopen(str(rust_path))
     def verify_png(source, data):
         if worker.shared:
             if worker.reference == ffi.NULL:
-                worker.reference = decoder.prepare_reference(source)
+                worker.reference = rust.prepare_reference(source)
                 if worker.reference == ffi.NULL:
                     raise ValueError("cannot decode reference PNG")
-            return decoder.verify_reference(worker.reference, ffi.from_buffer(data), len(data))
-        return decoder.verify_png_bytes(source, ffi.from_buffer(data), len(data))
-    if args.repeats is not None and args.repeats < 1:
+            return rust.verify_reference(worker.reference, ffi.from_buffer(data), len(data))
+        return rust.verify_png_bytes(source, ffi.from_buffer(data), len(data))
+    if args.repeats < 1:
         parser.error("use a positive repeat count")
-    default_repeats = args.repeats or 2
+    default_repeats = args.repeats
     if args.min_pixels < 0 or (args.raw_bytes_below is not None and args.raw_bytes_below <= 0):
         parser.error("image limits require a nonnegative pixel minimum and a positive byte limit")
-    if args.repeat_max_mb is not None and args.repeat_max_mb < 0:
+    if args.repeat_max_mb < 0:
         parser.error("--repeat-max-mb must be nonnegative")
-    repeat_max_mb = 2 if args.repeat_max_mb is None else args.repeat_max_mb
+    repeat_max_mb = args.repeat_max_mb
     rows = [json.loads(line) for line in (CORPUS / "manifest.jsonl").read_text().splitlines()]
     encoders = {e: PRESETS[e] for e in (args.encoder or PRESETS)}
     if args.preset:
@@ -186,13 +348,13 @@ def main():
             parser.error(f"unknown preset for selected encoders: {', '.join(sorted(unknown))}")
         encoders = {e: tuple(p for p in presets if p in requested)
                     for e, presets in encoders.items() if requested.intersection(presets)}
-    ffi.cdef("long long encode_native(const char *, const char *, const char *);")
-    native = {e: ffi.dlopen(str(BIN / f"{e}.{LIB_EXT}")).encode_native
+    ffi.cdef("""long long encode_native(const char *, const char *,
+                const unsigned char **, size_t *, void **);
+                void free_native(void *);""")
+    native = {e: ffi.dlopen(str(BIN / f"{e}.{LIB_EXT}"))
               for e in encoders if e in ("png-zlib", "png-ng", "zopflipng")}
+    ffi.cdef("const char *encoder_version(const char *);")
     worker = threading.local()
-    def init_worker():
-        worker.scratch = bytearray()
-        worker.dest = Path(tmp) / f"{threading.get_ident()}.png"
     rust_encoders = ("rust-png", "oxipng", "lastpng")
     ffi.cdef("""long long encode_png_bytes(const char *, const char *, const char *,
                 unsigned char **, size_t *, char *, size_t);
@@ -201,8 +363,6 @@ def main():
                 long long encode_prepared_png(const char *, const char *, void *, unsigned char **, size_t *, char *, size_t);
                 void free_png(unsigned char *, size_t);
                 _Bool inflate_idat(const unsigned char *, size_t, unsigned char *, size_t);""")
-    rust_path = Path(os.environ.get("CARGO_TARGET_DIR", HERE / "target")) / f"release/liblastpng_bench.{LIB_EXT}"
-    rust = ffi.dlopen(str(rust_path)) if rust_path.exists() or any(e in encoders for e in rust_encoders) else None
     def inflate(idat, length):
         if len(worker.scratch) < length:
             worker.scratch = bytearray(length)
@@ -229,130 +389,73 @@ def main():
             length = size[0]
             owned = ffi.gc(output[0], lambda data: rust.free_png(data, length))
             return ns, ffi.buffer(owned, length)
-        dest = worker.dest
-        try:
-            ns = native[encoder](preset.encode(), source, os.fsencode(dest))
-            if ns < 0:
-                raise ValueError(f"{encoder} encoding failed")
-            return ns, dest.read_bytes()
-        finally:
-            dest.unlink(missing_ok=True)
+        output = ffi.new("const unsigned char **")
+        size = ffi.new("size_t *")
+        owner = ffi.new("void **")
+        library = native[encoder]
+        ns = library.encode_native(preset.encode(), source, output, size, owner)
+        if ns < 0:
+            raise ValueError(f"{encoder} encoding failed")
+        handle = owner[0]
+        owned = ffi.gc(output[0], lambda data: library.free_native(handle))
+        return ns, ffi.buffer(owned, size[0])
     if LINUX:
-        os_version = platform.system() + " " + platform.release()
         cpu = next((line.partition(":")[2].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
                     if line.startswith("model name")), platform.machine())
     else:
-        os_version = platform.mac_ver()[0]
         cpu = subprocess.check_output(["sysctl","-n","machdep.cpu.brand_string"], text=True).strip()
-    run_info = (
-        "corpus-v1", os_version, platform.machine(), cpu,
-        args.workers, default_repeats, "libpng 1.6.59 + zlib 1.4 / RGBA16",
-        subprocess.check_output(["rustc","-V"], text=True).strip())
-    versions = ("1.6.59 + 1.4", "1.6.59 + 2.3.3", "0.18.1", "10.2.1", "1.0.3", "0.1.0 (six-level presets v3)")
-    profiles = [(e, v, "png-memory-to-png" if e == "zopflipng" else "pixels-to-png")
-                for e,v in zip(PRESETS,versions) if e in encoders]
-    images = [(r["path"],r["group"],r["size"],r["width"],r["height"],r["color_type"],r["depth"],r["adam7"]) for r in rows]
+    environment = dict(corpus="corpus-v1", os=platform.system().lower(), arch=platform.machine(), cpu=cpu,
+                       workers=args.workers, repeats=default_repeats, repeat_max_mb=repeat_max_mb,
+                       rustc=subprocess.check_output(["rustc","-V"], text=True).strip())
+    profiles = [(e, ffi.string((native[e] if e in native else rust).encoder_version(e.encode())).decode(),
+                 "png-memory-to-png" if e == "zopflipng" else "pixels-to-png") for e in encoders]
+    selected = [dict(environment, encoder=e, preset=p, version=v, boundary=b)
+                for e,v,b in profiles for p in encoders[e]]
+    images = [(environment["corpus"],r["path"],r["group"],r["size"],r["width"],r["height"],r["color_type"],r["depth"],r["adam7"]) for r in rows]
     try:
         lockfile = Path(str(args.database) + ".lock").open("a+b")
         fcntl.flock(lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except (FileNotFoundError, BlockingIOError) as exc:
         parser.error(f"cannot lock {args.database}: {exc}")
     db = sqlite3.connect(args.database)
-    legacy = False
-    if db.execute("SELECT count(*) FROM sqlite_master").fetchone()[0] and not db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='run'").fetchone():
-        parser.error("existing database does not contain a benchmark run")
-    if db.execute("SELECT count(*) FROM sqlite_master WHERE type='table'").fetchone()[0]:
-        legacy = "repeat_max_mb" not in {column[1] for column in db.execute("PRAGMA table_info(run)")}
-        if legacy and args.repeat_max_mb is not None:
-            parser.error("legacy databases resume with their original repeat policy")
-        original_workers, default_repeats = db.execute("SELECT workers,repeats FROM run").fetchone()
-        expected = (*run_info[:4], original_workers, default_repeats, *run_info[6:])
-        if (db.execute("SELECT * FROM run").fetchall() != [expected if legacy else (*expected, repeat_max_mb)]
-                or set(db.execute("SELECT * FROM images")) != set(images)):
-            parser.error("run conditions or image selection differ from the saved run")
-        if "workers" not in {column[1] for column in db.execute("PRAGMA table_info(measurements)")}:
-            db.execute(f"ALTER TABLE measurements ADD COLUMN workers INTEGER NOT NULL DEFAULT {int(original_workers)}")
-    else:
-        db.executescript("""
-        BEGIN;
-        CREATE TABLE run(corpus TEXT, os TEXT, arch TEXT, cpu TEXT, workers INTEGER, repeats INTEGER, decoder TEXT, rustc TEXT, repeat_max_mb INTEGER);
-        CREATE TABLE images(path TEXT PRIMARY KEY, category TEXT, bytes INTEGER, width INTEGER, height INTEGER, color INTEGER, depth INTEGER, adam7 INTEGER);
-        CREATE TABLE profiles(encoder TEXT PRIMARY KEY, version TEXT, boundary TEXT);
-        CREATE TABLE measurements(path TEXT, encoder TEXT, preset TEXT, repeat INTEGER, status TEXT, error TEXT,
-            encode_ns INTEGER, decode_ns INTEGER, png_bytes INTEGER, idat_bytes INTEGER, color INTEGER, depth INTEGER,
-            adam7 INTEGER, filters BLOB, workers INTEGER NOT NULL, PRIMARY KEY(path, encoder, preset));
-        CREATE TABLE attempts(path TEXT, encoder TEXT, preset TEXT, repeat INTEGER, error TEXT,
-            PRIMARY KEY(path, encoder, preset, repeat)) WITHOUT ROWID;
-    """)
-        db.execute("INSERT INTO run VALUES (?,?,?,?,?,?,?,?,?)", (*run_info, repeat_max_mb))
-        db.executemany("INSERT INTO images VALUES (?,?,?,?,?,?,?,?)", images)
-    old_profile = db.execute("SELECT version FROM profiles WHERE encoder='lastpng'").fetchone()
-    if "lastpng" in encoders and old_profile in (("0.1.0",), ("0.1.0 (five-level presets v2)",)):
-        with db:
-            for table in (("measurements",) if legacy else ("measurements", "attempts")):
-                if old_profile == ("0.1.0",):
-                    db.execute(f"UPDATE {table} SET preset='retired-' || preset WHERE encoder='lastpng' AND preset IN ('1','2')")
-                    db.execute(f"UPDATE {table} SET preset='1' WHERE encoder='lastpng' AND preset='0'")
-                db.execute(f"UPDATE {table} SET preset='retired-5' WHERE encoder='lastpng' AND preset='5'")
-            db.execute("UPDATE profiles SET version=? WHERE encoder='lastpng'", (versions[-1],))
-    saved = {row[0]: row for row in db.execute("SELECT * FROM profiles")}
-    for profile in profiles:
-        if profile[0] in saved and saved[profile[0]] != profile:
-            parser.error(f"{profile[0]} profile differs from the saved run")
-    new_profiles = [p for p in profiles if p[0] not in saved]
-    if new_profiles:
-        with db:
-            db.executemany("INSERT INTO profiles VALUES (?,?,?)", new_profiles)
-            record_linkage(db, ffi, [p[0] for p in new_profiles])
+    db.execute("PRAGMA foreign_keys=ON")
+    try:
+        saved = read_series(db)
+        if not args.overwrite:
+            check_series(saved, selected)
+        if db.execute("SELECT count(*) FROM sqlite_master WHERE type='table'").fetchone()[0]:
+            migrate_series(db)
+        else:
+            with db:
+                db.execute("""CREATE TABLE images(corpus TEXT, path TEXT, category TEXT, bytes INTEGER,
+                    width INTEGER, height INTEGER, color INTEGER, depth INTEGER, adam7 INTEGER,
+                    PRIMARY KEY(corpus,path))""")
+                db.execute(SERIES_SCHEMA)
+                db.execute(MEASUREMENTS_SCHEMA)
+        series_ids = prepare_series(db, selected, args.overwrite)
+    except ValueError as exc:
+        parser.error(str(exc))
+    with db:
+        db.executemany("INSERT OR IGNORE INTO images VALUES (?,?,?,?,?,?,?,?,?)", images)
+    record_linkage(db, ffi, encoders)
     rows = [r for r in rows if r["width"] * r["height"] >= args.min_pixels
             and (args.raw_bytes_below is None or pixel_bytes(r) < args.raw_bytes_below)]
-    db.execute("""CREATE TABLE IF NOT EXISTS repeat_overrides(
-        path TEXT, encoder TEXT, preset TEXT, repeats INTEGER NOT NULL,
-        PRIMARY KEY(path,encoder,preset)) WITHOUT ROWID""")
-    if args.overwrite:
-        keys = [(r["path"], e, p) for r in rows for e, presets in encoders.items() for p in presets]
-        with db:
-            db.executemany("DELETE FROM measurements WHERE path=? AND encoder=? AND preset=?", keys)
-            if not legacy:
-                db.executemany("DELETE FROM attempts WHERE path=? AND encoder=? AND preset=?", keys)
-            repeats = args.repeats or 2
-            if repeats == default_repeats:
-                db.executemany("DELETE FROM repeat_overrides WHERE path=? AND encoder=? AND preset=?", keys)
-            else:
-                db.executemany("INSERT OR REPLACE INTO repeat_overrides VALUES (?,?,?,?)",
-                               ((*key, repeats) for key in keys))
-    overrides = {(path, encoder, preset): count for path, encoder, preset, count
-                 in db.execute("SELECT path,encoder,preset,repeats FROM repeat_overrides")}
-    observations = (db.execute("SELECT path,encoder,preset,repeat,status='ok' FROM measurements") if legacy else
-                    db.execute("SELECT path,encoder,preset,repeat,error IS NULL FROM attempts"))
-    started = set()
-    complete = set()
-    for path, encoder, preset, repeat, ok in observations:
-        started.add((path, encoder, preset))
-        if ok:
-            complete.add((path, encoder, preset, repeat))
-    selected_paths = {r["path"] for r in rows}
-    complete = {job for job in complete if job[0] in selected_paths and job[2] in encoders.get(job[1], ())}
+    complete_keys = set()
+    for (encoder, preset), series_id in series_ids.items():
+        complete_keys.update((path, encoder, preset) for path, in db.execute(
+            "SELECT path FROM measurements WHERE series_id=? AND status='ok'", (series_id,)))
+    complete = 0
     jobs = []
-    new_overrides = []
     for row in rows:
-        allow_repeats = legacy or pixel_bytes(row) <= repeat_max_mb * 1_000_000
+        allow_repeats = repeat_max_mb is None or pixel_bytes(row) <= repeat_max_mb * 1_000_000
         for encoder, presets in encoders.items():
             for preset in presets:
                 key = (row["path"], encoder, preset)
-                repeats = overrides.get(key, default_repeats)
-                if allow_repeats and args.repeats is not None and args.repeats != repeats:
-                    if key in started or key in overrides:
-                        parser.error("repeat count differs for selected measurements; omit --repeats to resume or use --overwrite")
-                    repeats = args.repeats
-                    new_overrides.append((*key, repeats))
-                for repeat in range(1, (repeats if allow_repeats else 1) + 1):
-                    job = (row["path"], encoder, preset, repeat)
-                    if job not in complete:
-                        jobs.append(job)
-    with db:
-        db.executemany("INSERT INTO repeat_overrides VALUES (?,?,?,?)", new_overrides)
+                attempts = default_repeats if allow_repeats else 1
+                if key in complete_keys:
+                    complete += 1
+                else:
+                    jobs.append((*key, attempts))
     rng = random.Random(71)
     rng.shuffle(jobs)
     print(f"{len(jobs)} pending measurements", flush=True)
@@ -364,8 +467,7 @@ def main():
     signal.signal(signal.SIGINT, request_stop)
     errors = 0
     written = 0
-    # Only short, read-only encodes share input buffers. Other adapters keep
-    # their original single-attempt lifetime and interruption granularity.
+    # Only short, read-only encodes share input buffers.
     by_path = {}
     batches = []
     for job in jobs:
@@ -379,25 +481,27 @@ def main():
     rng.shuffle(batches)
     pending = iter(batches)
     def run_batch(batch):
-        worker.shared = len(batch) > 1
+        first = batch[0]
+        fast = (first[1] == "lastpng" and first[2] in ("1", "2")) or (first[1] == "rust-png" and first[2] in ("fastest", "fast"))
+        worker.shared = len(batch) > 1 or (fast and first[3] > 1)
         worker.source = worker.reference = ffi.NULL
         results = []
         try:
             for job in batch:
                 if stopped:
                     break
-                results.append(run_one(job, verify_png, encode_png, inflate if rust else None))
+                result = run_one(job, verify_png, encode_png, lambda: stopped)
+                if result is not None:
+                    results.append(result)
             return results
         finally:
             if worker.source != ffi.NULL:
                 rust.free_source(worker.source)
             if worker.reference != ffi.NULL:
-                decoder.free_reference(worker.reference)
-            if len(worker.scratch) > 2_000_000:
-                worker.scratch = bytearray()
-    with (tempfile.TemporaryDirectory() as tmp,
-          ThreadPoolExecutor(args.workers, initializer=init_worker) as pool,
-          tqdm(total=len(complete) + len(jobs), initial=len(complete), unit="obs",
+                rust.free_reference(worker.reference)
+    worker.scratch = bytearray()
+    with (ThreadPoolExecutor(args.workers) as pool,
+          tqdm(total=complete + len(jobs), initial=complete, unit="obs",
                desc="Measurements", smoothing=0.03) as progress):
         futures = set()
         buffered = []
@@ -412,6 +516,15 @@ def main():
             done, futures = wait(futures, timeout=timeout, return_when=FIRST_COMPLETED)
             for future in done:
                 for result in future.result():
+                    if result[4] == "ok" and len(result) == 8:
+                        try:
+                            metadata = structure(result[7], inflate)
+                            result = (*result[:7], *metadata[:-1], zlib_ng.compress(metadata[-1], 5))
+                        except (ValueError, OSError, zlib.error, struct.error) as exc:
+                            result = (*result[:4], "error", str(exc), *([None] * 7))
+                        finally:
+                            if len(worker.scratch) > 2_000_000:
+                                worker.scratch = bytearray()
                     if not buffered:
                         deadline = monotonic() + 0.25
                     buffered.append(result)
@@ -420,11 +533,10 @@ def main():
                         progress.write(str(result[:6]))
             if buffered and (len(buffered) >= 32 or monotonic() >= deadline or not futures):
                 with db:
-                    for result in buffered:
-                        if legacy:
-                            db.execute("INSERT OR REPLACE INTO measurements VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (*result, args.workers))
-                        else:
-                            save_observation(db, result, args.workers)
+                    db.executemany("""INSERT OR REPLACE INTO measurements(
+                        path,series_id,attempts,status,error,encode_ns,png_bytes,idat_bytes,
+                        color,depth,adam7,filters_zcompressed) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                   ((result[0], series_ids[result[1:3]], *result[3:]) for result in buffered))
                 written += len(buffered)
                 progress.update(len(buffered))
                 buffered.clear()

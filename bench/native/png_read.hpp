@@ -37,7 +37,7 @@ struct Image {
     bool has_key = false;
     std::vector<png_bytep> rows;
 };
-static Image decode(Input input, bool rgba16, bool corpus_input) {
+static Image decode(Input input, bool rgba16, bool corpus_input, bool compact = false) {
     auto fail = [](png_structp, png_const_charp message) { throw std::runtime_error(message); };
     auto warn = [](png_structp, png_const_charp message) {
         if (std::strncmp(message, "iCCP:", 5) != 0)
@@ -71,22 +71,28 @@ static Image decode(Input input, bool rgba16, bool corpus_input) {
     if (trns && im.type == PNG_COLOR_TYPE_PALETTE) im.alpha.assign(alpha, alpha + count);
     else if (trns) { im.key = *key; im.has_key = true; }
     if (rgba16) {
-        png_set_expand_16(png);
+        if (compact) png_set_expand(png);
+        else png_set_expand_16(png);
         png_set_gray_to_rgb(png);
-        if (!trns && !(im.type & PNG_COLOR_MASK_ALPHA)) png_set_add_alpha(png, 65535, PNG_FILLER_AFTER);
+        if (!trns && !(im.type & PNG_COLOR_MASK_ALPHA))
+            png_set_add_alpha(png, compact && im.depth != 16 ? 255 : 65535, PNG_FILLER_AFTER);
     }
     png_set_interlace_handling(png);
     png_read_update_info(png, info);
     auto stride = png_get_rowbytes(png, info);
-    if (rgba16 && stride != size_t(im.width) * 8) throw std::runtime_error("unexpected RGBA16 stride");
+    if (rgba16) {
+        im.depth = png_get_bit_depth(png, info);
+        if (stride != size_t(im.width) * 4 * (im.depth / 8))
+            throw std::runtime_error("unexpected RGBA stride");
+    }
     im.data.resize(stride * im.height);
     for (unsigned y = 0; y < im.height; ++y) im.rows.push_back(im.data.data() + y * stride);
     png_read_image(png, im.rows.data());
     png_read_end(png, nullptr);
     return im;
 }
-static Image decode(const Bytes& bytes, bool rgba16, bool corpus_input) {
-    return decode({bytes.data(), bytes.size()}, rgba16, corpus_input);
+static Image decode(const Bytes& bytes, bool rgba16, bool corpus_input, bool compact = false) {
+    return decode({bytes.data(), bytes.size()}, rgba16, corpus_input, compact);
 }
 static long long elapsed(Clock::time_point start) {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();

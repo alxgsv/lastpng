@@ -26,17 +26,22 @@ RUN for dep in ng zlib; do \
 COPY native/png.cpp native/png_read.hpp native/verify.cpp native/verify.h native/
 # Keep the two libpng/zlib pairs private to their respective adapters.
 RUN for dep in zlib ng; do \
-        libs=(-I"$BUILD/png-$dep/include" "$BUILD/png-$dep/lib/libpng16.a" "$BUILD/$dep/lib/libz.a" -Wl,--exclude-libs,ALL); \
+        libs=(-I"$BUILD/png-$dep/include" -I"$BUILD/$dep/include" "$BUILD/png-$dep/lib/libpng16.a" "$BUILD/$dep/lib/libz.a" -Wl,--exclude-libs,ALL); \
         g++ -O3 -std=c++17 -fPIC -shared native/png.cpp "${libs[@]}" -Wl,-Map,"$BUILD/bin/png-$dep.map" -o "$BUILD/bin/png-$dep.so"; \
         if [ "$dep" = zlib ]; then g++ -O3 -std=c++17 -fPIC -shared native/verify.cpp "${libs[@]}" -o "$BUILD/bin/libbenchverify.so"; fi; \
     done
 FROM base AS zopfli
-RUN curl -fsSL https://codeload.github.com/google/zopfli/tar.gz/refs/tags/zopfli-1.0.3 | tar xz && \
-    cmake -S zopfli-zopfli-1.0.3 -B zopfli -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+ENV ZOPFLI_COMMIT=ec2eabdaa8721aeef3028d2c7a82e05373db4eaf
+RUN mkdir zopfli-src && \
+    curl -fsSL "https://codeload.github.com/google/zopfli/tar.gz/$ZOPFLI_COMMIT" | tar xz --strip-components=1 -C zopfli-src && \
+    cmake -S zopfli-src -B zopfli -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
         -DCMAKE_INSTALL_PREFIX="$BUILD/zopfli" -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_SHARED_LIBS=OFF && \
     cmake --build zopfli -j4 && cmake --install zopfli
 COPY native/zopfli.cpp native/
-RUN g++ -O3 -std=c++17 -fPIC -shared native/zopfli.cpp -I/tmp/src/zopfli-zopfli-1.0.3/src/zopflipng \
+RUN zopfli_version=$(sed -n 's/^set(PACKAGE_VERSION "\(.*\)")/\1/p' "$BUILD/zopfli/lib/cmake/Zopfli/ZopfliConfigVersion.cmake") && \
+    g++ -O3 -std=c++17 -fPIC -shared native/zopfli.cpp -I/tmp/src/zopfli-src/src/zopflipng \
+    "-DBENCH_ZOPFLI_VERSION=\"$zopfli_version\"" "-DBENCH_ZOPFLI_COMMIT=\"${ZOPFLI_COMMIT:0:8}\"" \
     "$BUILD/zopfli/lib/libzopflipng.a" "$BUILD/zopfli/lib/libzopfli.a" -Wl,--exclude-libs,ALL -o "$BUILD/bin/zopflipng.so"
 
 FROM base AS bench

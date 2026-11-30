@@ -4,7 +4,12 @@
 #include <iostream>
 #include <iterator>
 
-extern "C" long long encode_native(const char* preset, const char* path, const char* dest) try {
+extern "C" const char* encoder_version(const char*) {
+    return BENCH_ZOPFLI_VERSION " git " BENCH_ZOPFLI_COMMIT;
+}
+
+extern "C" long long encode_native(const char* preset, const char* path,
+    const unsigned char** data, size_t* size, void** owner) try {
     std::ifstream in(path, std::ios::binary);
     if (!in) return -1;
     std::vector<unsigned char> input(std::istreambuf_iterator<char>(in), {}), output;
@@ -16,10 +21,15 @@ extern "C" long long encode_native(const char* preset, const char* path, const c
     int error = ZopfliPNGOptimize(input, opts, false, &output);
     auto dt = std::chrono::steady_clock::now() - start;
     if (error) return -1;
-    std::ofstream out(dest, std::ios::binary);
-    out.write(reinterpret_cast<const char*>(output.data()), output.size());
-    out.close();
-    return out ? std::chrono::duration_cast<std::chrono::nanoseconds>(dt).count() : -1;
+    auto* buffer = new std::vector<unsigned char>(std::move(output));
+    *data = buffer->data();
+    *size = buffer->size();
+    *owner = buffer;
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(dt).count();
 } catch (const std::exception&) {
     return -1;
+}
+
+extern "C" void free_native(void* owner) {
+    delete static_cast<std::vector<unsigned char>*>(owner);
 }

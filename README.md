@@ -13,13 +13,13 @@ LastPNG is a Rust PNG encoder with six compression levels, a C API, and a Pillow
 
 ## Full-corpus comparison
 
-The benchmark measures in-memory PNG encoding on an Apple M4 Pro using a corpus of 4,079 images. All encoders start from decoded pixels except ZopfliPNG, which takes the original PNG as input.
+The benchmark measures in-memory PNG encoding on an Apple M4 Pro using a corpus of 4,079 images. ZopfliPNG takes PNG bytes as input. The other encoders start from decoded pixels.
 
 - **rust-png** is the Rust `png` crate (0.18.1).
 - **png-zlib** is libpng 1.6.59 built with zlib 1.4. Preset 6 selects zlib compression level 6.
 - **png-ng** is libpng 1.6.59 built with zlib-ng 2.3.3 for DEFLATE compression.
 - **OxiPNG** is the Rust PNG optimizer (10.2.1), called through its raw-image API.
-- **zopflipng** is the ZopfliPNG optimizer from Zopfli 1.0.3. Its default preset uses 15 iterations for small images and 5 for large ones.
+- **zopflipng** is the ZopfliPNG optimizer; the benchmark build pins commit `ec2eabda` with its bundled LodePNG fixes. Its default preset uses 15 iterations for DEFLATE inputs under 200,000 bytes and 5 otherwise. Preset 5 always uses 5 iterations.
 
 **Encode (s)** sums per-image encoding times. **PNG (MB)** sums output sizes in decimal megabytes. A preset is on the **Pareto frontier** if improving either total requires giving up ground on the other among the listed presets.
 
@@ -41,13 +41,15 @@ The benchmark measures in-memory PNG encoding on an Apple M4 Pro using a corpus 
 | OxiPNG | 1 | 385.89 | 771.33 | Yes |
 | **LastPNG** | 6 | 638.87 | 768.54 | Yes |
 | OxiPNG | 2 | 808.46 | 765.07 | Yes |
-| OxiPNG | 3 | 1383.97 | 760.05 | Yes |
+| OxiPNG | 3 | 1383.77 | 760.05 | Yes |
+| zopflipng | 5 | 14119.57 | 759.05 |  |
+| zopflipng | default | 14297.12 | 758.97 |  |
 | OxiPNG | 4 | 1904.69 | 757.46 | Yes |
-| zopflipng | default | 14244.52* | 756.95* | — |
+| OxiPNG | 5 | 6354.48 | 756.40 | Yes |
 
-\* ZopfliPNG totals cover 4,076 of 4,079 images. Two failed to encode and one failed output validation. Only complete runs count toward the Pareto frontier.
+All listed presets have verified results for all 4,079 images.
 
-Results from November 29, 2026. [Benchmark method and commands](bench/README.md) · [Measurement database](bench/full-arm64.sqlite)
+Results updated November 30, 2026. [Benchmark method and commands](bench/README.md) · [Measurement database](bench/full-arm64.sqlite)
 
 ## LastPNG against its closest competitors
 
