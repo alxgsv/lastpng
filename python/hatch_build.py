@@ -21,6 +21,17 @@ class LastPngBuild(BuildHookInterface):
         ffi.cdef("""
             int lastpng_decode_pillow_rows(const uint8_t *data, size_t len,
                 uint8_t *const *rows, uint32_t width, uint32_t height, size_t stride,
+                uint8_t allow_truncated,
+                char error[256]);
+
+            typedef struct APngDecoder APngDecoder;
+            typedef int64_t (*LastPngStreamIo)(int64_t offset, int whence,
+                uint8_t *buffer, size_t len);
+            APngDecoder *lastpng_apng_new(LastPngStreamIo stream_io, uint32_t frame,
+                uint8_t allow_truncated, char error[256]);
+            void lastpng_apng_free(APngDecoder *decoder);
+            int lastpng_apng_pillow_rows(APngDecoder *decoder, uint32_t frame,
+                uint8_t *const *rows, uint32_t width, uint32_t height, size_t stride,
                 char error[256]);
 
             typedef struct {

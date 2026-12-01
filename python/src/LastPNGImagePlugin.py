@@ -37,12 +37,76 @@ def _raster(capsule, layout, size):
     return raster
 
 
+class _SharedInput:
+    """Keep bytes until both Pillow and Rust have passed them."""
+
+    def __init__(self, fp):
+        self.fp = fp
+        self.position = self.start = fp.tell()
+        self.data = bytearray()
+        self.rust_position = None
+
+    def tell(self):
+        return self.position
+
+    def seek(self, offset, whence=0):
+        if whence == 0:
+            position = offset
+        elif whence == 1:
+            position = self.position + offset
+        elif whence == 2:
+            position = self.fp.seek(offset, whence)
+        else:
+            raise ValueError("invalid whence")
+        if position < 0:
+            raise ValueError("negative seek position")
+        self.position = position
+        return position
+
+    def read(self, size=-1):
+        data = self.read_at(self.position, size)
+        self.position += len(data)
+        # Retain a small header for animation detection, not all raw metadata.
+        if self.rust_position is None and len(self.data) > 8192:
+            self.discard()
+        return data
+
+    def read_at(self, position, size):
+        if position < self.start:
+            self.fp.seek(position)
+            self.start = position
+            self.data.clear()
+        end = self.start + len(self.data)
+        target = position + size
+        while size < 0 or end < target:
+            if self.fp.tell() != end:
+                self.fp.seek(end)
+            chunk = self.fp.read(ImageFile.SAFEBLOCK if size < 0 else min(target - end, ImageFile.SAFEBLOCK))
+            if not chunk:
+                break
+            self.data.extend(chunk)
+            end += len(chunk)
+        begin = position - self.start
+        return bytes(self.data[begin:] if size < 0 else self.data[begin:begin + size])
+
+    def discard(self):
+        position = (self.position if self.rust_position is None else
+                    min(self.position, self.rust_position))
+        # Reclaim in batches so copying the remaining bytes stays linear.
+        if position - self.start >= len(self.data) // 2:
+            del self.data[:position - self.start]
+            self.start = position
+
+    def close(self):
+        self.data.clear()
+        self.fp.close()
+
+
 class _PngDecoder(ImageFile.PyDecoder):
     _pulls_fd = True
 
-    def decode(self, buffer):
-        # The tile offset is the start of the first IDAT payload. Bound the
-        # input at the next chunk header, even for a PNG embedded in a stream.
+    def _static_png(self, allow_truncated):
+        # Bound the input at the next chunk header after the IDAT sequence.
         fp = self.fd
         fp.seek(-8, 1)
         length, name = struct.unpack(">I4s", ImageFile._safe_read(fp, 8))
@@ -50,36 +114,217 @@ class _PngDecoder(ImageFile.PyDecoder):
             raise OSError("missing PNG image data")
         while name == b"IDAT":
             fp.seek(length + 4, 1)
-            length, name = struct.unpack(">I4s", ImageFile._safe_read(fp, 8))
+            header = fp.read(8)
+            if len(header) < 8:
+                if not allow_truncated:
+                    raise OSError("Truncated File Read")
+                break
+            length, name = struct.unpack(">I4s", header)
         end = fp.tell()
+        if allow_truncated:
+            fp.seek(0, 2)
+            end = min(end, fp.tell())
         fp.seek(0)
-        data = ImageFile._safe_read(fp, end)
+        data = fp.read(end) if allow_truncated else ImageFile._safe_read(fp, end)
         # Pillow's load_end starts at the final IDAT CRC and reads trailing metadata.
-        fp.seek(end - 12)
+        fp.seek(end - 12 if len(header) == 8 else end)
+        return data
+
+    def _skip_apng_frame(self, length, allow_truncated):
+        fp = self.fd
+        png = self.args[0]
+        while True:
+            if allow_truncated:
+                remaining = length + 4
+                while remaining:
+                    chunk = fp.read(min(remaining, ImageFile.SAFEBLOCK))
+                    if not chunk:
+                        return
+                    remaining -= len(chunk)
+            else:
+                fp.seek(length + 4, 1)
+            next_header = fp.read(8)
+            if len(next_header) < 8:
+                if not allow_truncated:
+                    raise OSError("Truncated File Read")
+                break
+            length, name = struct.unpack(">I4s", next_header)
+            if name not in (b"IDAT", b"fdAT"):
+                fp.seek(-12, 1)
+                break
+            if name == b"fdAT":
+                # Keep Pillow's APNG sequence validation in sync across chunks.
+                try:
+                    png.call(name, fp.tell(), length)
+                except EOFError:
+                    pass
+                length -= 4
+
+    def decode(self, buffer):
+        allow_truncated = ImageFile.LOAD_TRUNCATED_IMAGES
         capsule = self.im.ptr
         raster = _raster(capsule, _LAYOUTS[PIL.__version__], self.im.size)
-        pixel_bytes = {"1": 1, "P": 1, "L": 1, "I;16": 2, "RGB": 4, "RGBA": 4, "LA": 4}
+        pixel_bytes = {"1": 1, "P": 1, "L": 1, "I;16": 2, "RGB": 4, "RGBA": 4, "LA": 4}[self.im.mode]
+        rows = ffi.cast("uint8_t *const *", raster.image) + self.state.yoff
+        if self.state.xoff:
+            rows = ffi.new("uint8_t *[]", [
+                rows[y] + self.state.xoff * pixel_bytes for y in range(self.state.ysize)
+            ])
         error = ffi.new("char[256]")
-        if _library("lastpng_decoder").lastpng_decode_pillow_rows(
-            data, len(data), ffi.cast("uint8_t *const *", raster.image),
-            raster.xsize, raster.ysize, raster.xsize * pixel_bytes[self.im.mode], error,
-        ):
-            raise OSError(ffi.string(error).decode(errors="replace"))
-        return -1, 0
+        library = _library("lastpng_decoder")
+        png = self.args[0]
+        sequence = png._seq_num if png is not None else None
+        try:
+            if png is not None:
+                self._skip_apng_frame(self.args[3], allow_truncated)
+                result = library.lastpng_apng_pillow_rows(
+                    self.args[1][0], self.args[2], rows, self.state.xsize, self.state.ysize,
+                    self.state.xsize * pixel_bytes, error,
+                )
+                if self.args[1][2]:
+                    raise self.args[1][2].pop()
+            else:
+                data = self._static_png(allow_truncated)
+                result = library.lastpng_decode_pillow_rows(
+                    data, len(data), rows, self.state.xsize, self.state.ysize,
+                    self.state.xsize * pixel_bytes, allow_truncated, error,
+                )
+            if result:
+                raise OSError(ffi.string(error).decode(errors="replace"))
+            return -1, 0
+        except BaseException:
+            if png is not None:
+                png._seq_num = sequence
+                self.args[1][0] = None
+            raise
 
 
 class _PngImageFile(PngImagePlugin.PngImageFile):
+    def load(self):
+        if getattr(self, "_lastpng_metadata_failed", False):
+            raise OSError("PNG metadata loading failed; reopen the image")
+        result = super().load()
+        if getattr(self, "_lastpng_seek_loaded", None) is False:
+            self._lastpng_seek_loaded = True
+        return result
+
+    def _open(self):
+        if sys.implementation.name == "cpython" and PIL.__version__ in _LAYOUTS:
+            self.fp = _SharedInput(self.fp)
+        super()._open()
+        if self.png.im_n_frames is None:
+            self._unbuffer()
+
+    def _unbuffer(self):
+        if isinstance(self.fp, _SharedInput):
+            shared = self.fp
+            if shared.fp.tell() != shared.tell():
+                shared.fp.seek(shared.tell())
+            self.fp = self._fp = self.png.fp = shared.fp
+
+    def verify(self):
+        # Verification has only one reader and does not need replay storage.
+        self._unbuffer()
+        super().verify()
+
+    def load_end(self):
+        if isinstance(self.fp, _SharedInput) and self.tell() == self.n_frames - 1:
+            self._release_reader()
+            self.fp.rust_position = None
+        try:
+            super().load_end()
+        except BaseException:
+            self._fail_metadata()
+            raise
+        if isinstance(self.fp, _SharedInput):
+            self.fp.discard()
+
+    def _seek(self, frame, rewind=False):
+        if rewind:
+            self._release_reader()
+        # Pillow loads the previous frame before modifying it for the transition.
+        self._lastpng_seek_loaded = False
+        try:
+            super()._seek(frame, rewind)
+        except BaseException:
+            if self._lastpng_seek_loaded:
+                self._fail_metadata()
+            raise
+        finally:
+            del self._lastpng_seek_loaded
+        if rewind:
+            self.png.queue.clear()
+
+    def _fail_metadata(self):
+        self._lastpng_metadata_failed = True
+        self._release_reader()
+        if isinstance(self._fp, _SharedInput):
+            self._fp.data.clear()
+
+    def _release_reader(self):
+        state = getattr(self, "_lastpng_reader", None)
+        if state is not None:
+            state[0] = None
+        self._lastpng_reader = None
+
+    def _close_fp(self):
+        self._release_reader()
+        # Release handles while preserving the pending tile of an unloaded frame.
+        self.tile = [tile._replace(args=(None,)) if tile.codec_name == "lastpng_png" else tile
+                     for tile in self.tile]
+        super()._close_fp()
+
     def load_prepare(self):
         super().load_prepare()
-        if (self.png.im_n_frames is None and not ImageFile.LOAD_TRUNCATED_IMAGES
-                and sys.implementation.name == "cpython" and PIL.__version__ in _LAYOUTS):
-            self.tile = [self.tile[0]._replace(codec_name="lastpng_png")]
+        if sys.implementation.name == "cpython" and PIL.__version__ in _LAYOUTS:
+            args = (None,)
+            if self.png.im_n_frames is not None:
+                allow_truncated = ImageFile.LOAD_TRUNCATED_IMAGES
+                state = getattr(self, "_lastpng_reader", None)
+                if state is None or state[0] is None or state[1] != allow_truncated:
+                    fp = self.fp
+                    fp.seek(self.tile[0][2])
+                    fp.rust_position = 0
+                    errors = []
+
+                    @ffi.callback("int64_t(int64_t, int, uint8_t *, size_t)", error=-1)
+                    def stream_io(offset, whence, buffer, length):
+                        try:
+                            if buffer == ffi.NULL:
+                                fp.fp.seek(offset, whence)
+                                return fp.fp.tell()
+                            data = fp.read_at(offset, length)
+                            fp.rust_position = offset + len(data)
+                            ffi.buffer(buffer, length)[:len(data)] = data
+                            fp.discard()
+                            return len(data)
+                        except BaseException as error:
+                            errors.append(error)
+                            return -1
+
+                    library = _library("lastpng_decoder")
+                    error = ffi.new("char[256]")
+                    reader = library.lastpng_apng_new(stream_io, self.tell(), allow_truncated, error)
+                    if reader != ffi.NULL:
+                        # Keep the callback and its file alive until the Reader is destroyed.
+                        reader = ffi.gc(reader, lambda ptr, stream_io=stream_io: library.lastpng_apng_free(ptr))
+                    if errors:
+                        raise errors.pop()
+                    if reader == ffi.NULL:
+                        raise OSError(ffi.string(error).decode(errors="replace"))
+                    state = self._lastpng_reader = [reader, allow_truncated, errors]
+                # Pillow has already read the chunk header and any fdAT sequence number.
+                args = (self.png, state, self.tell(), self._PngImageFile__idat)
+            self.tile = [self.tile[0]._replace(
+                codec_name="lastpng_png",
+                args=args,
+            )]
             self._PngImageFile__idat = 0
 
 
 def _metadata(im, icc):
     before, after = [], []
-    single = {b"cHRM", b"cICP", b"gAMA", b"tIME", b"sRGB", b"pHYs"}
+    single = {b"cHRM", b"cICP", b"gAMA", b"tIME", b"sRGB", b"pHYs", b"mDCV", b"cLLI"}
     dpi = im.encoderinfo.get("dpi")
     if icc:
         before.append((b"iCCP", b"ICC Profile\0\0" + zlib.compress(icc)))
@@ -93,6 +338,10 @@ def _metadata(im, icc):
             raise ValueError("iCCP in pnginfo: pass the uncompressed ICC profile with icc_profile=")
         if name in {b"IHDR", b"PLTE", b"tRNS", b"IDAT", b"IEND", b"bKGD", b"hIST", b"sBIT"}:
             raise ValueError(f"LASTPNG cannot accept {name!r} in pnginfo")
+        if name in {b"mDCV", b"cLLI"}:
+            size = 24 if name == b"mDCV" else 8
+            if name not in single or len(data) != size:
+                raise ValueError(f"supply one {name.decode()} chunk containing {size} bytes")
         if name == b"pHYs":
             if dpi or name not in single:
                 raise ValueError("supply only one pHYs chunk or dpi")
@@ -107,6 +356,8 @@ def _metadata(im, icc):
             continue
         dest = after if name[1:2].islower() and len(chunk) == 3 and chunk[2] else before
         dest.append((name, data))
+    if b"mDCV" not in single and b"cICP" in single:
+        raise ValueError("mDCV requires a cICP chunk")
     if dpi:
         before.append((b"pHYs", struct.pack(">IIB", *(int(v / 0.0254 + 0.5) for v in dpi), 1)))
     if exif := im.encoderinfo.get("exif"):
