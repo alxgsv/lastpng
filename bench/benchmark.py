@@ -475,7 +475,7 @@ def main():
     parser.add_argument("--raw-bytes-below", type=int, help="only measure inputs with fewer packed pixel bytes")
     parser.add_argument("--encoder", nargs="+", action="extend",
                         metavar=ENCODER_METAVAR,
-                        help="select encoders and optional presets (repeatable; default: six PNG encoders)\n" + PRESET_HELP)
+                        help="select encoders and optional presets (repeatable; default: eight PNG encoders)\n" + PRESET_HELP)
     parser.add_argument("--overwrite", action="store_true", help="clear entire selected encoder/preset series before measuring")
     parser.add_argument("--resume", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -525,7 +525,7 @@ def main():
     manifest = args.manifest if args.manifest is not None else CORPUS / "main.jsonl"
     rows = [json.loads(line) for line in manifest.read_text().splitlines()]
     native = {e: ffi.dlopen(str(BIN / f"{e}.{LIB_EXT}"))
-              for e in encoders if e in ("png-zlib", "png-ng", "zopflipng", *NON_PNG)}
+              for e in encoders if e in ("png-zlib", "png-ng", "spng-miniz", "spng-ng", "zopflipng", *NON_PNG)}
     adapters = {e: NativeAdapter(ffi, rust, library, e) for e, library in native.items()}
     ffi.cdef("const char *encoder_version(const char *);")
     worker = threading.local()

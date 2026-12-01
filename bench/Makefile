@@ -8,10 +8,11 @@ iteration:
 
 .PHONY: docker_build docker_shell
 docker_build:
+	python3 build/prepare-spng-training.py .build/spng-training
 	docker build --platform linux/amd64 -f build/Dockerfile -t lastpng-bench:amd64 .
 
 docker_shell:
 	docker run --rm -it --platform linux/amd64 -v "$(abspath ..):/work" \
 		-v lastpng-bench-amd64-registry:/root/.cargo/registry \
 		-v lastpng-bench-amd64-target:/opt/bench/target lastpng-bench:amd64 \
-		bash -c 'cargo build --lib --release --locked && exec bash'
+		bash

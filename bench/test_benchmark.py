@@ -53,7 +53,10 @@ class EncoderSelectionTests(unittest.TestCase):
         self.assertEqual(benchmark.select_encoders(['avif-aom:9,10', 'jxl:11']),
                          {'avif-aom': ('9', '10'), 'jxl': ('11',)})
         self.assertEqual(benchmark.select_encoders(['fnbli']), {'fnbli': ('default',)})
-
+        for encoder in ('spng-miniz', 'spng-ng'):
+            self.assertEqual(benchmark.select_encoders(None)[encoder], tuple(map(str, range(1, 10))))
+            self.assertEqual(benchmark.select_encoders([encoder]), {encoder: tuple(map(str, range(1, 10)))})
+            self.assertEqual(benchmark.select_encoders([encoder + ':0']), {encoder: ('0',)})
 
     def test_presets_belong_to_each_encoder_and_repeated_selections_merge(self):
         self.assertEqual(benchmark.select_encoders(['lastpng:3,1', 'webp:5,6', 'lastpng:2']),

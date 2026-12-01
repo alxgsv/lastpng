@@ -40,6 +40,8 @@ for variant in zlib ng; do
     clang++ -std=c++17 -O3 -dynamiclib native/png.cpp -I"$prefix/include" -I"$dep/include" \
         "$prefix/lib/libpng16.dylib" "$dep/lib/libz.dylib" -o "$work/bin/png-$variant.dylib"
 done
+python3 build/prepare-spng-training.py "$work/spng-training"
+bash build/build-spng.sh "$work"
 build_cmake "zopfli-$zopfli_commit" zopfli -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DBUILD_SHARED_LIBS=OFF
 prefix="$work/zopfli"

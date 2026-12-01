@@ -35,12 +35,13 @@ python benchmark.py fnbli-amd64.sqlite --encoder fnbli
 
 ## Encoders and selection
 
-`--encoder` accepts multiple names with optional presets, for example `lastpng:1,2,3 webp:5,6`. Omitted, it selects the six PNG encoders. A name without presets selects all listed levels except those marked explicit.
+`--encoder` accepts multiple names with optional presets, for example `lastpng:1,2,3 webp:5,6`. Omitted, it selects the eight PNG encoders. A name without presets selects all listed levels except those marked explicit.
 
 | Encoder | Presets | Settings / limits |
 |---|---|---|
 | lastpng | 1–6 | L6 experimental |
 | png-zlib / png-ng | 1–9 | libpng with zlib / zlib-ng; adaptive filters |
+| spng-miniz / spng-ng | 1–9; explicit 0 | libspng 0.7.4 with miniz 3.1.2 / zlib-ng 2.3.3; PGO; default filter selection |
 | rust-png | fastest, fast, 1–5, balanced, 7–8, high | balanced = 6; high = 9 |
 | oxipng | 0–6 | Hidden-color optimization enabled |
 | zopflipng | default, 5 | Default: 15 iterations on small images, 5 on large; preset 5: always 5. Lossy transparent enabled; lossy 8-bit disabled |
@@ -54,6 +55,8 @@ python benchmark.py fnbli-amd64.sqlite --encoder fnbli
 `avif-aom` uses reversible YCgCo-Re (8-bit RGB → 10-bit 4:4:4) because an eight-image, single-threaded pilot at speed 6 produced 14.8% smaller output than GBR, with slower encoding. Stock `avifenc --lossless` defaults to GBR/identity and speed 6. Here, `--encoder avif-aom` selects speeds 0–8 by default. [avifenc defaults](https://github.com/AOMediaCodec/libavif/blob/main/apps/avifenc.c).
 
 Filter images with `--min-pixels` or `--raw-bytes-below`. Input conversion and eligibility follow the policy below.
+
+Both libspng builds train PGO on `corpus/subset.jsonl`, in manifest order: levels 0, 4 for miniz and 0, 1, 6 for zlib-ng. PGO covers libspng and its compression library; training runs during the build and does not write benchmark results.
 
 ```sh
 uv run --project bench bench/benchmark.py bench/full-arm64.sqlite \

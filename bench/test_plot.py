@@ -17,7 +17,7 @@ class PlotTests(unittest.TestCase):
         self.assertEqual(len(set(colors.values())), len(colors))
         for encoder in plot.PRESETS:
             self.assertEqual(plot.encoder_colors([encoder]), {encoder: colors[encoder]})
-        selected = ['png-ng', 'lastpng', 'png-zlib', 'fnbli']
+        selected = ['spng-ng', 'lastpng', 'spng-miniz', 'fnbli']
         self.assertEqual(plot.encoder_colors(selected), {name: colors[name] for name in selected})
 
     @unittest.skipUnless(find_spec('matplotlib'), 'requires the plot extra')
@@ -29,7 +29,7 @@ class PlotTests(unittest.TestCase):
         self.assertEqual(colors, plot.encoder_colors(list(reversed(names))))
         self.assertEqual(len(set(colors.values())), len(names))
         self.assertEqual({name: colors[name] for name in plot.PRESETS}, plot.encoder_colors(plot.PRESETS))
-        for name in ('fnbli', *(f'new-encoder-{i}' for i in range(40))):
+        for name in ('spng-miniz', 'spng-ng', 'fnbli', *(f'new-encoder-{i}' for i in range(40))):
             channels = to_rgb(colors[name])
             linear = [channel / 12.92 if channel <= .04045 else ((channel + .055) / 1.055) ** 2.4
                       for channel in channels]
@@ -242,7 +242,9 @@ class PlotTests(unittest.TestCase):
                 plot.parse_selectors([selector])
 
     def test_default_presets_exclude_explicit_levels_from_the_shared_sample_set(self):
-        defaults = {'avif-aom': tuple(map(str, range(9))),
+        defaults = {'spng-miniz': tuple(map(str, range(1, 10))),
+                    'spng-ng': tuple(map(str, range(1, 10))),
+                    'avif-aom': tuple(map(str, range(9))),
                     'jxl': tuple(map(str, range(1, 11)))}
         with tempfile.TemporaryDirectory() as directory:
             database = Path(directory) / 'defaults.sqlite'
@@ -266,9 +268,9 @@ class PlotTests(unittest.TestCase):
             for encoder, presets in defaults.items():
                 comparison = plot.load_comparison(database, [encoder])
                 self.assertEqual({p.preset for p in comparison.points}, set(presets))
-            comparison = plot.load_comparison(database, ['avif-aom:9,10', 'jxl:11'])
+            comparison = plot.load_comparison(database, ['spng-miniz:0', 'spng-ng:0', 'avif-aom:9,10', 'jxl:11'])
             self.assertEqual({(p.encoder, p.preset) for p in comparison.points},
-                             {('avif-aom', '9'), ('avif-aom', '10'), ('jxl', '11')})
+                             {('spng-miniz', '0'), ('spng-ng', '0'), ('avif-aom', '9'), ('avif-aom', '10'), ('jxl', '11')})
             self.assertEqual(comparison.images, 1)
 
     def test_size_axis_starts_at_zero_only_within_33_percent_of_its_height(self):

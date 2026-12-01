@@ -41,7 +41,10 @@ pub struct NativeSource {
 
 fn normalize(image: &mut Prepared, encoder: &str) -> bool {
     use png::{BitDepth, ColorType};
-    if matches!(encoder, "png-zlib" | "png-ng" | "zopflipng") {
+    if matches!(
+        encoder,
+        "png-zlib" | "png-ng" | "spng-miniz" | "spng-ng" | "zopflipng"
+    ) {
         return true;
     }
     if encoder == "imagezero" && !matches!(image.source_color, ColorType::Rgb | ColorType::Rgba) {
@@ -136,7 +139,10 @@ pub unsafe extern "C" fn prepare_native_source(
             let encoder = CStr::from_ptr(encoder).to_str()?;
             let path = Path::new(std::ffi::OsStr::from_bytes(CStr::from_ptr(path).to_bytes()));
             let encoded = fs::read(path)?;
-            let transformations = if matches!(encoder, "png-zlib" | "png-ng" | "zopflipng") {
+            let transformations = if matches!(
+                encoder,
+                "png-zlib" | "png-ng" | "spng-miniz" | "spng-ng" | "zopflipng"
+            ) {
                 png::Transformations::IDENTITY
             } else {
                 png::Transformations::EXPAND

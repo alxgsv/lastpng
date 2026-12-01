@@ -5,6 +5,8 @@ from copy import copy
 PRESETS = {
     "png-zlib": tuple(map(str, range(1, 10))),
     "png-ng": tuple(map(str, range(1, 10))),
+    "spng-miniz": tuple(map(str, range(10))),
+    "spng-ng": tuple(map(str, range(10))),
     "rust-png": ("fastest", "fast", "1", "2", "3", "4", "5", "balanced", "7", "8", "high"),
     "oxipng": tuple(map(str, range(7))),
     "zopflipng": ("default", "5"),
@@ -19,6 +21,8 @@ PRESETS = {
 NON_PNG = ("imagezero", "fnbli", "webp", "avif-aom", "jxl", "qoi")
 DEFAULT_PRESETS = {
     **PRESETS,
+    "spng-miniz": PRESETS["spng-miniz"][1:],
+    "spng-ng": PRESETS["spng-ng"][1:],
     "avif-aom": PRESETS["avif-aom"][:9],
     "jxl": PRESETS["jxl"][:-1],
 }

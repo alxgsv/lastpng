@@ -176,23 +176,37 @@ class NativeFormatTests(unittest.TestCase):
     def test_avif_native_grayscale_and_rgb(self):
         self.check_encoder('avif-aom', ('6',))
 
-    def test_libpng_adapters_preserve_packed_rows_palette_keys_and_16bit(self):
+    def test_native_png_adapters_preserve_packed_rows_palette_keys_and_16bit(self):
         self.ffi.cdef('long long verify_png_bytes(const char*,const unsigned char*,size_t);')
         cases = [
             (self.png(0, 1, b'\x80', transparency=b'\0\x01'), 0, 1),
             (self.png(3, 1, b'\x40', width=2, palette=bytes([255, 0, 0, 0, 0, 255]),
                       transparency=bytes([0, 123])), 3, 1),
             (self.png(6, 16, bytes([0, 1, 18, 52, 171, 205, 255, 255])), 6, 16),
+            (self.png(2, 8, bytes([11, 22, 33]), transparency=struct.pack('>HHH', 11, 22, 33)), 2, 8),
+            (self.png(0, 16, b'\x12\x34', transparency=b'\x12\x34'), 0, 16),
         ]
-        for name in ('png-zlib', 'png-ng'):
+        for color, channels, depths in ((0, 1, (1, 2, 4, 8, 16)), (2, 3, (8, 16)),
+                                         (3, 1, (1, 2, 4, 8)), (4, 2, (8, 16)), (6, 4, (8, 16))):
+            for depth in depths:
+                width, height = 17, 5
+                stride = (width * channels * depth + 7) // 8
+                pixels = bytes((i * 71 + i // 13) % 256 for i in range(stride * height))
+                palette = bytes(channel for i in range(1 << depth) for channel in (i, 255 - i, i)) if color == 3 else None
+                transparency = bytes(range(1 << depth)) if color == 3 else None
+                cases.append((self.png(color, depth, pixels, width=width, height=height,
+                                       palette=palette, transparency=transparency), color, depth))
+        for name in ('png-zlib', 'png-ng', 'spng-miniz', 'spng-ng'):
             library = self.ffi.dlopen(str(benchmark.BIN / f'{name}.{benchmark.LIB_EXT}'))
             codec = benchmark.NativeAdapter(self.ffi, self.rust, library, name)
-            for source, color, depth in cases:
-                with self.subTest(encoder=name, color=color, depth=depth):
-                    ns, data = codec.encode('1', source)
-                    self.assertGreaterEqual(ns, 0)
-                    self.assertGreaterEqual(self.rust.verify_png_bytes(source, self.ffi.from_buffer(data), len(data)), 0)
-                    self.assertEqual(benchmark.structure(bytes(data))[2:4], (color, depth))
+            presets = benchmark.PRESETS[name] if name.startswith('spng-') else ('1',)
+            for preset in presets:
+                for source, color, depth in cases:
+                    with self.subTest(encoder=name, preset=preset, color=color, depth=depth):
+                        ns, data = codec.encode(preset, source)
+                        self.assertGreaterEqual(ns, 0)
+                        self.assertGreaterEqual(self.rust.verify_png_bytes(source, self.ffi.from_buffer(data), len(data)), 0)
+                        self.assertEqual(benchmark.structure(bytes(data))[2:4], (color, depth))
 
     def test_preparation_preserves_sample_depth_and_removes_opaque_alpha(self):
         source = self.png(6, 16, bytes([17, 17, 34, 34, 51, 51, 255, 255]))

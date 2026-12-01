@@ -29,6 +29,12 @@ RUN for dep in zlib ng; do \
         libs=(-I"$BUILD/png-$dep/include" -I"$BUILD/$dep/include" "$BUILD/png-$dep/lib/libpng16.a" "$BUILD/$dep/lib/libz.a" -Wl,--exclude-libs,ALL); \
         g++ -O3 -std=c++17 -fPIC -shared native/png.cpp "${libs[@]}" -Wl,-Map,"$BUILD/bin/png-$dep.map" -o "$BUILD/bin/png-$dep.so"; \
     done
+FROM base AS spng
+COPY native/spng.cpp native/image.hpp native/
+COPY build/spng_train.cpp build/build-spng.sh build/
+COPY .build/spng-training/ /opt/bench/.build/spng-training/
+RUN bash build/build-spng.sh "$BUILD"
+
 FROM base AS zopfli
 ENV ZOPFLI_COMMIT=ec2eabdaa8721aeef3028d2c7a82e05373db4eaf
 RUN mkdir zopfli-src && \
@@ -104,6 +110,7 @@ COPY pyproject.toml uv.lock ./
 ENV UV_LINK_MODE=copy
 RUN uv sync --locked --python /usr/bin/python3
 COPY --from=png /opt/bench/.build/bin/ .build/bin/
+COPY --from=spng /opt/bench/.build/bin/ .build/bin/
 COPY --from=zopfli /opt/bench/.build/bin/ .build/bin/
 COPY --from=imagezero /opt/bench/.build/bin/ .build/bin/
 COPY --from=fnbli /opt/bench/.build/bin/ .build/bin/
