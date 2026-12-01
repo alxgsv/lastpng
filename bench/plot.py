@@ -219,7 +219,7 @@ def place_labels(fig, ax, groups, colors, speed=False):
                 occupied.append(best[2])
 
 
-def render(comparison, output, database_name, speed=False, linear=False):
+def render(comparison, output, database_name, speed=False, linear=False, title_prefix=None):
     import matplotlib
     matplotlib.use('Agg')
     from matplotlib import pyplot as plt
@@ -234,7 +234,8 @@ def render(comparison, output, database_name, speed=False, linear=False):
     fig, ax = plt.subplots(figsize=(14.6, 8))
     fig.subplots_adjust(left=.06, right=.977, bottom=.105, top=.865)
     png_encoders = set(PRESETS).difference(NON_PNG)
-    prefix = 'PNG' if all(p.encoder in png_encoders for p in comparison.points) else 'Shared samples:'
+    prefix = title_prefix if title_prefix is not None else (
+        'PNG' if all(p.encoder in png_encoders for p in comparison.points) else 'Shared samples:')
     title = f'{prefix} size and encoding {"speed" if speed else "time"}'
     fig.text(.06, .94, title, fontsize=24,
              weight='bold', color='#172b3b')
@@ -350,6 +351,7 @@ def main():
     parser.add_argument('database', type=Path)
     parser.add_argument('--speed', action='store_true', help='plot per-image median MPx/s and encoded size as a percentage of source raster')
     parser.add_argument('--linear', action='store_true', help='use a linear time axis (does not affect --speed)')
+    parser.add_argument('--title-prefix', help='replace the title text before "size and encoding time/speed"')
     parser.add_argument('--encoder', nargs='+', action='extend', default=[], metavar=ENCODER_METAVAR,
                         help='encoders and optional presets; default: all current presets in the database\n' + PRESET_HELP)
     parser.add_argument('-o', '--output', type=Path, required=True, metavar='FILE.svg|FILE.png',
@@ -359,7 +361,7 @@ def main():
         parser.error('--output must end in .svg or .png')
     try:
         comparison = load_comparison(args.database, args.encoder, args.speed)
-        render(comparison, args.output, args.database.name, args.speed, args.linear)
+        render(comparison, args.output, args.database.name, args.speed, args.linear, args.title_prefix)
     except (ValueError, sqlite3.Error) as error:
         parser.error(str(error))
     print(f'{comparison.images:,} shared images, {len(comparison.points)} presets -> {args.output}')

@@ -193,7 +193,7 @@ def check_series(saved, selected):
     return warnings
 
 
-def list_series(db, database):
+def list_series(db, database, external_corpus=None):
     saved = read_series(db)
     if not saved:
         print("No benchmark series.")
@@ -244,7 +244,8 @@ def list_series(db, database):
         if any(series[field] is None for field in ('workers', 'repeats', 'repeat_max_mb')):
             print(f"# {selector}: saved timing settings are unknown; cannot generate a resume command.")
             continue
-        print(shlex.join(['python', sys.argv[0], str(database), '--encoder', selector,
+        corpus_args = ['--corpus', str(external_corpus), '--corpus-id', series['corpus']] if external_corpus is not None else []
+        print(shlex.join(['python', sys.argv[0], str(database), *corpus_args, '--encoder', selector,
                           '--workers', str(series['workers']), '--repeats', str(series['repeats']),
                           '--repeat-max-mb', str(series['repeat_max_mb'])]))
 
@@ -458,8 +459,11 @@ def record_linkage(db, ffi, encoders):
 
 
 def main():
+    global CORPUS
     parser = argparse.ArgumentParser(formatter_class=EncoderHelpFormatter)
     parser.add_argument("database", type=Path)
+    parser.add_argument("--corpus", type=Path, help="external corpus directory containing manifest.jsonl (requires --corpus-id)")
+    parser.add_argument("--corpus-id", help="immutable external corpus identifier (requires --corpus)")
     parser.add_argument("--list", action="store_true", help="list saved series and commands to resume incomplete measurements without modifying the database")
     parser.add_argument("--linkage-only", action="store_true", help="record libpng adapter dependencies without measuring images")
     parser.add_argument("--workers", type=int, choices=range(1, 11), default=4)
@@ -473,11 +477,15 @@ def main():
     parser.add_argument("--overwrite", action="store_true", help="clear entire selected encoder/preset series before measuring")
     parser.add_argument("--resume", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if (args.corpus is None) != (args.corpus_id is None):
+        parser.error("use --corpus and --corpus-id together")
+    if args.corpus is not None:
+        CORPUS = args.corpus.resolve()
     if args.list:
         try:
             with sqlite3.connect(args.database.resolve().as_uri() + '?mode=ro', uri=True) as db:
                 db.execute('BEGIN')
-                list_series(db, args.database)
+                list_series(db, args.database, args.corpus)
         except (sqlite3.Error, ValueError) as exc:
             parser.error(str(exc))
         return
@@ -558,7 +566,7 @@ def main():
                     if line.startswith("model name")), platform.machine())
     else:
         cpu = subprocess.check_output(["sysctl","-n","machdep.cpu.brand_string"], text=True).strip()
-    environment = dict(corpus="corpus-v1", os=platform.system().lower(), arch=platform.machine(), cpu=cpu,
+    environment = dict(corpus=args.corpus_id or "corpus-v1", os=platform.system().lower(), arch=platform.machine(), cpu=cpu,
                        workers=args.workers, repeats=default_repeats, repeat_max_mb=repeat_max_mb,
                        rustc=subprocess.check_output(["rustc","-V"], text=True).strip())
     profiles = [(e, ffi.string((native[e] if e in native else rust).encoder_version(e.encode())).decode(),
