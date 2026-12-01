@@ -10,6 +10,12 @@ jobs:
     name: Build / sdist
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -19,10 +25,31 @@ jobs:
         run: |
           python -m pip install build
           python -m build --sdist --outdir dist ./python
+
+      - uses: actions/attest@v4
+        id: provenance
+        with:
+          subject-path: dist/*.tar.gz
+
+      - name: Convert build provenance for PyPI
+        env:
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: |
+          python -m pip install pypi-attestations
+          for package in dist/*.tar.gz; do
+            python -m pypi_attestations convert --output-file "$package.slsa.attestation" "$BUNDLE"
+          done
+
       - uses: actions/upload-artifact@v7
         with:
           archive: false
           path: dist/*.tar.gz
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          path: dist/*.slsa.attestation
           if-no-files-found: error
 
   build-linux:
@@ -30,6 +57,11 @@ jobs:
     needs: build-sdist
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     strategy:
       fail-fast: false
       matrix:
@@ -57,10 +89,35 @@ jobs:
           target: wheel
           build-args: BASE=${{ matrix.base }}
           outputs: type=local,dest=wheels
+
+      - uses: actions/attest@v4
+        id: provenance
+        with:
+          subject-path: wheels/*.whl
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Convert build provenance for PyPI
+        env:
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: |
+          python -m pip install pypi-attestations
+          for package in wheels/*.whl; do
+            python -m pypi_attestations convert --output-file "$package.slsa.attestation" "$BUNDLE"
+          done
+
       - uses: actions/upload-artifact@v7
         with:
           archive: false
           path: wheels/*.whl
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          path: wheels/*.slsa.attestation
           if-no-files-found: error
 
   test-linux:
@@ -95,6 +152,12 @@ jobs:
     needs: build-sdist
     runs-on: macos-15
     timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -117,10 +180,31 @@ jobs:
           python -m pip install --upgrade pip packaging
           python -m pip wheel --no-deps --wheel-dir wheels dist/*.tar.gz
           python .github/scripts/check-wheel.py wheels/*.whl macosx_11_0_universal2
+
+      - uses: actions/attest@v4
+        id: provenance
+        with:
+          subject-path: wheels/*.whl
+
+      - name: Convert build provenance for PyPI
+        env:
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: |
+          python -m pip install pypi-attestations
+          for package in wheels/*.whl; do
+            python -m pypi_attestations convert --output-file "$package.slsa.attestation" "$BUNDLE"
+          done
+
       - uses: actions/upload-artifact@v7
         with:
           archive: false
           path: wheels/*.whl
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          path: wheels/*.slsa.attestation
           if-no-files-found: error
 
   test-macos:
@@ -153,6 +237,11 @@ jobs:
     needs: build-sdist
     runs-on: windows-2022
     timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     defaults:
       run:
         shell: bash
@@ -177,10 +266,32 @@ jobs:
           python -m pip install --upgrade pip packaging pefile
           python -m pip wheel --no-deps --wheel-dir wheels dist/*.tar.gz
           python .github/scripts/check-wheel.py wheels/*.whl win_amd64
+
+      - uses: actions/attest@v4
+        id: provenance
+        with:
+          subject-path: wheels/*.whl
+
+      - name: Convert build provenance for PyPI
+        env:
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+          PYTHONUTF8: '1'
+        run: |
+          python -m pip install pypi-attestations
+          for package in wheels/*.whl; do
+            python -m pypi_attestations convert --output-file "$package.slsa.attestation" "$BUNDLE"
+          done
+
       - uses: actions/upload-artifact@v7
         with:
           archive: false
           path: wheels/*.whl
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          path: wheels/*.slsa.attestation
           if-no-files-found: error
 
   test-windows:
@@ -229,29 +340,22 @@ jobs:
           python -m pip install --only-binary=:all: pytest wheels/*.whl
           python -m pytest -q -p no:cacheprovider python/tests
 
-  attest:
-    name: Attest distributions
+  publish:
+    name: Publish to PyPI
     needs: [test-linux, test-macos, test-windows, test-python]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    environment: pypi
     permissions:
       id-token: write
+
     steps:
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
       - uses: actions/download-artifact@v8
         with:
           pattern: 'lastpngimageplugin-*'
           path: dist
           merge-multiple: true
           skip-decompress: true
-      - name: Sign distributions for PyPI
-        run: |
-          python -m pip install pypi-attestations
-          python -m pypi_attestations sign dist/*.whl dist/*.tar.gz
-      - uses: actions/upload-artifact@v7
-        with:
-          name: pypi-attestations
-          path: dist/*.publish.attestation
-          if-no-files-found: error
+
+      - name: Publish distributions with attestations
+        uses: pypa/gh-action-pypi-publish@release/v1
