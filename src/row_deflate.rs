@@ -67,11 +67,11 @@ pub(crate) fn compress(
 
 #[cfg(test)]
 mod tests {
-    use super::{FilterProbe, compress};
+    use super::{FilterProbe, compress, lastpng_alloc_compressor};
+    use std::ptr::NonNull;
 
     #[test]
-    fn probe_size_matches_written_stream() {
-        let mut probe = FilterProbe::new().unwrap();
+    fn probe_size_matches_written_stream_at_every_effort() {
         let mut state = 219_u32;
         let noise: Vec<_> = (0..196_608)
             .map(|_| {
@@ -81,12 +81,19 @@ mod tests {
             .collect();
         let mut mixed = noise.clone();
         mixed[32_768..65_536].fill(0);
-        for len in [0, 1, 47, 48, 256, 16_384, 65_535, 65_536, noise.len()] {
-            for data in [&noise[..len], &mixed[..len]] {
-                assert_eq!(
-                    probe.compressed_size(data),
-                    compress(data, 0, 2).unwrap().len()
-                );
+        let repeated: Vec<_> = noise.iter().map(|b| b & 3).collect();
+        for effort in 1..=12 {
+            let mut probe = FilterProbe {
+                compressor: NonNull::new(unsafe { lastpng_alloc_compressor(effort) }).unwrap(),
+            };
+            for len in [0, 1, 47, 48, 256, 16_384, 65_535, 65_536, noise.len()] {
+                for data in [&noise[..len], &mixed[..len], &repeated[..len]] {
+                    assert_eq!(
+                        probe.compressed_size(data),
+                        compress(data, 0, effort).unwrap().len(),
+                        "effort {effort}, input length {len}"
+                    );
+                }
             }
         }
     }
@@ -115,5 +122,23 @@ mod tests {
                 assert_eq!(decoded, input);
             }
         }
+    }
+
+    #[test]
+    fn high_effort_uses_cheaper_literals_for_short_matches() {
+        let mut state = 19_u32;
+        let input: Vec<_> = (0..32_769)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((state >> 24) & 3) as u8
+            })
+            .collect();
+        let stream = compress(&input, 0, 8).unwrap();
+        // The same parse used 9,001 bytes before replacing costly matches.
+        assert!(stream.len() <= 8_985);
+        assert_eq!(
+            miniz_oxide::inflate::decompress_to_vec_zlib(&stream).unwrap(),
+            input
+        );
     }
 }

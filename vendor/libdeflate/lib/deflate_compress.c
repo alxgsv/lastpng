@@ -1661,6 +1661,59 @@ deflate_compute_full_len_codewords(struct libdeflate_compressor *c,
 	}
 }
 
+/* Return the exact saving from literals under the already selected tree. */
+static unsigned
+deflate_match_literal_savings(const struct deflate_codes *codes,
+			      const u8 *data, u32 length, unsigned offset_slot,
+			      unsigned min_literal_bits)
+{
+	unsigned length_slot, match_bits;
+	unsigned literal_bits = 0;
+
+	/* Reject before looking up match costs when even their maximum loses. */
+	if (length * min_literal_bits >= MAX_LITLEN_CODEWORD_LEN +
+	    DEFLATE_MAX_EXTRA_LENGTH_BITS + MAX_OFFSET_CODEWORD_LEN +
+	    DEFLATE_MAX_EXTRA_OFFSET_BITS)
+		return 0;
+	length_slot = deflate_length_slot[length];
+	match_bits = codes->lens.litlen[DEFLATE_FIRST_LEN_SYM + length_slot] +
+		deflate_extra_length_bits[length_slot] + codes->lens.offset[offset_slot] +
+		deflate_extra_offset_bits[offset_slot];
+	if (length * min_literal_bits >= match_bits)
+		return 0;
+	for (u32 i = 0; i < length; i++) {
+		unsigned width = codes->lens.litlen[data[i]];
+
+		if (width == 0)
+			return 0;
+		literal_bits += width;
+		if (literal_bits >= match_bits)
+			return 0;
+	}
+	return match_bits - literal_bits;
+}
+
+/* Size-only trials must make the same literal decisions as emission. */
+static u32
+deflate_count_literal_savings(const struct deflate_codes *codes, const u8 *block,
+			     const struct deflate_sequence *sequences,
+			     unsigned min_literal_bits)
+{
+	u32 saved = 0;
+
+	for (const struct deflate_sequence *seq = sequences; ; seq++) {
+		u32 length = seq->litrunlen_and_length >> SEQ_LENGTH_SHIFT;
+
+		block += seq->litrunlen_and_length & SEQ_LITRUNLEN_MASK;
+		if (length == 0)
+			break;
+		saved += deflate_match_literal_savings(codes, block, length,
+			seq->offset_slot, min_literal_bits);
+		block += length;
+	}
+	return saved;
+}
+
 /* Write a match to the output buffer. */
 #define WRITE_MATCH(c_, codes_, length_, offset_, offset_slot_)		\
 do {									\
@@ -1737,6 +1790,7 @@ deflate_flush_block(struct libdeflate_compressor *c,
 	u32 uncompressed_cost = 3;
 	u32 best_cost;
 	struct deflate_codes *codes;
+	unsigned min_literal_bits = 8;
 	unsigned sym;
 
 	ASSERT(block_length >= MIN_BLOCK_LENGTH ||
@@ -1809,8 +1863,24 @@ deflate_flush_block(struct libdeflate_compressor *c,
 	 */
 
 	best_cost = MIN(dynamic_cost, MIN(static_cost, uncompressed_cost));
+	if (c->compression_level == 8 &&
+	    best_cost != uncompressed_cost && best_cost != static_cost) {
+		min_literal_bits = MAX_LITLEN_CODEWORD_LEN;
+		for (sym = 0; sym < 256; sym++) {
+			unsigned width = c->codes.lens.litlen[sym];
+
+			if (width != 0)
+				min_literal_bits = MIN(min_literal_bits, width);
+			if (min_literal_bits == 1)
+				break;
+		}
+	}
 
 	if (!out_next) {
+		if (c->compression_level == 8 && best_cost != uncompressed_cost)
+			best_cost -= deflate_count_literal_savings(
+				best_cost == static_cost ? &c->static_codes : &c->codes,
+				block_begin, sequences, min_literal_bits);
 		os->measured_bytes += (bitcount + best_cost) >> 3;
 		os->bitcount = (bitcount + best_cost) & 7;
 		return;
@@ -1964,67 +2034,13 @@ deflate_flush_block(struct libdeflate_compressor *c,
 	} else
 #endif /* SUPPORT_NEAR_OPTIMAL_PARSING */
 	{
-		/* Output the literals and matches from the sequences list. */
-		const struct deflate_sequence *seq;
-
-		for (seq = sequences; ; seq++) {
-			u32 litrunlen = seq->litrunlen_and_length &
-					SEQ_LITRUNLEN_MASK;
-			u32 length = seq->litrunlen_and_length >>
-				     SEQ_LENGTH_SHIFT;
-			unsigned lit;
-
-			/* Output a run of literals. */
-			if (CAN_BUFFER(4 * MAX_LITLEN_CODEWORD_LEN)) {
-				for (; litrunlen >= 4; litrunlen -= 4) {
-					lit = *in_next++;
-					ADD_BITS(codes->codewords.litlen[lit],
-						 codes->lens.litlen[lit]);
-					lit = *in_next++;
-					ADD_BITS(codes->codewords.litlen[lit],
-						 codes->lens.litlen[lit]);
-					lit = *in_next++;
-					ADD_BITS(codes->codewords.litlen[lit],
-						 codes->lens.litlen[lit]);
-					lit = *in_next++;
-					ADD_BITS(codes->codewords.litlen[lit],
-						 codes->lens.litlen[lit]);
-					FLUSH_BITS();
-				}
-				if (litrunlen-- != 0) {
-					lit = *in_next++;
-					ADD_BITS(codes->codewords.litlen[lit],
-						 codes->lens.litlen[lit]);
-					if (litrunlen-- != 0) {
-						lit = *in_next++;
-						ADD_BITS(codes->codewords.litlen[lit],
-							 codes->lens.litlen[lit]);
-						if (litrunlen-- != 0) {
-							lit = *in_next++;
-							ADD_BITS(codes->codewords.litlen[lit],
-								 codes->lens.litlen[lit]);
-						}
-					}
-					FLUSH_BITS();
-				}
-			} else {
-				while (litrunlen--) {
-					lit = *in_next++;
-					ADD_BITS(codes->codewords.litlen[lit],
-						 codes->lens.litlen[lit]);
-					FLUSH_BITS();
-				}
-			}
-
-			if (length == 0) { /* Last sequence? */
-				ASSERT(in_next == in_end);
-				break;
-			}
-
-			/* Output a match. */
-			WRITE_MATCH(c, codes, length, seq->offset,
-				    seq->offset_slot);
-			in_next += length;
+		/* Select the specialized sequence loop once per block. */
+		if (c->compression_level == 8) {
+#define REPLACE_MATCHES_WITH_LITERALS
+#include "deflate_write_sequences.h"
+#undef REPLACE_MATCHES_WITH_LITERALS
+		} else {
+#include "deflate_write_sequences.h"
 		}
 	}
 
