@@ -24,7 +24,8 @@ _LAYOUTS = {
 @lru_cache(maxsize=2)
 def _library(stem="lastpng"):
     name = {"darwin": f"lib{stem}.dylib", "win32": f"{stem}.dll"}.get(sys.platform, f"lib{stem}.so")
-    return ffi.dlopen(str(Path(_abi.__file__).with_name(name)))
+    flags = 0 if sys.platform == "win32" else ffi.RTLD_NOW | ffi.RTLD_LOCAL
+    return ffi.dlopen(str(Path(_abi.__file__).with_name(name)), flags)
 
 
 def _raster(capsule, layout, size):

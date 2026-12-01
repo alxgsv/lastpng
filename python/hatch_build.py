@@ -1,5 +1,7 @@
 import json
+import os
 import platform
+import shutil
 import subprocess
 import sys
 import sysconfig
@@ -53,22 +55,36 @@ class LastPngBuild(BuildHookInterface):
         ffi.set_source("_lastpng._abi", None)
         ffi.emit_python_code(str(bindings))
 
+        universal2 = sys.platform == "darwin" and {"arm64", "x86_64"}.issubset(
+            os.environ.get("ARCHFLAGS", "").split())
+        targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"] if universal2 else [None]
         for crate, name in [(rust, "lastpng"), (root / "decoder", "lastpng_decoder")]:
-            artifacts = subprocess.check_output(
-                ["cargo", "build", "--lib", "--release", "--locked", "--message-format=json-render-diagnostics"],
-                cwd=crate, text=True,
-            )
-            library = next(
-                Path(path) for item in map(json.loads, artifacts.splitlines())
-                if item["reason"] == "compiler-artifact" and item["target"]["name"] == name
-                for path in item["filenames"] if Path(path).suffix in {".dylib", ".so", ".dll"}
-            )
+            libraries = []
+            for target in targets:
+                command = ["cargo", "build", "--lib", "--release", "--locked", "--message-format=json-render-diagnostics"]
+                if target:
+                    command += ["--target", target]
+                artifacts = subprocess.check_output(command, cwd=crate, text=True)
+                libraries.append(next(
+                    Path(path) for item in map(json.loads, artifacts.splitlines())
+                    if item["reason"] == "compiler-artifact" and item["target"]["name"] == name
+                    for path in item["filenames"] if Path(path).suffix in {".dylib", ".so", ".dll"}
+                ))
+            library = libraries[0]
+            if sys.platform == "darwin":
+                library = Path(self.generated.name) / library.name
+                if universal2:
+                    subprocess.run(["lipo", "-create", *map(str, libraries), "-output", str(library)], check=True)
+                else:
+                    shutil.copyfile(libraries[0], library)
+                subprocess.run(["install_name_tool", "-id", f"@rpath/{library.name}", str(library)], check=True)
+                subprocess.run(["codesign", "--force", "--sign", "-", str(library)], check=True)
             build_data["force_include"][str(library)] = f"_lastpng/{library.name}"
         plat = sysconfig.get_platform().replace("-", "_").replace(".", "_")
         if sys.platform == "darwin":
             target = subprocess.check_output(["rustc", "--print", "deployment-target"], cwd=rust, text=True)
             major, minor, *_ = target.strip().split("=")[1].split(".") + ["0"]
-            plat = f"macosx_{major}_{minor}_{platform.machine()}"
+            plat = f"macosx_{major}_{minor}_{'universal2' if universal2 else platform.machine()}"
         build_data["pure_python"] = False
         build_data["tag"] = f"py3-none-{plat}"
         build_data["force_include"][str(bindings)] = "_lastpng/_abi.py"

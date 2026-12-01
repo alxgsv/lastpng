@@ -37,6 +37,24 @@ from source requires a Rust toolchain and a C compiler.
 To install from a repository checkout, run `python -m pip install ./python` from
 the repository root.
 
+GitHub Actions builds wheels on every push: manylinux 2.28 and musllinux 1.2 for
+x86_64 and ARM64, macOS 11 universal2, and Windows x64 (MSVC). Each wheel contains both native libraries,
+including the encoder's vendored libdeflate. The checks verify binary architecture,
+private exports, dynamic dependencies, and loading without Pillow or CFFI.
+Each platform is tested with all supported Pillow versions on CPython 3.12.
+CPython 3.10, 3.11, 3.13, and 3.14 are also tested with Pillow 13.0.0.
+Wheels are retained as workflow artifacts; publishing remains manual.
+Windows wheels statically link the C runtime and require no separate VC Redistributable.
+All platforms build wheels from the same sdist, produced once at the start of the workflow.
+
+To build a universal2 wheel locally, install both Rust targets and run:
+
+```sh
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+ARCHFLAGS='-arch arm64 -arch x86_64' MACOSX_DEPLOYMENT_TARGET=11.0 \
+    python -m pip wheel --no-deps --wheel-dir wheels ./python
+```
+
 The plugin reads pixel rows directly, so keep the image unchanged until `save()` returns.
 Serialize loading, seeking, and pixel access on the same image object.
 
