@@ -98,10 +98,7 @@ Rerun to resume: completed/unsupported files are skipped, failures and interrupt
 
 ## Results and plots
 
-The plot tool also prints a Markdown table of Pareto-frontier time/size tradeoffs.
-It marks a candidate worth keeping when it saves at least 1% per doubling of time
-relative to the last retained point. This report always uses total time and size;
-it does not filter the graph.
+The plot tool also prints a Markdown table of Pareto-frontier time/size tradeoffs. It marks a candidate worth keeping when it saves at least 1% per doubling of time relative to the last retained point. This report always uses total time and size; it does not filter the graph.
 
 ```sh
 uv run --project bench --extra plot bench/plot.py bench/full-arm64.sqlite \

@@ -228,3 +228,30 @@ jobs:
         run: |
           python -m pip install --only-binary=:all: pytest wheels/*.whl
           python -m pytest -q -p no:cacheprovider python/tests
+
+  attest:
+    name: Attest distributions
+    needs: [test-linux, test-macos, test-windows, test-python]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: 'lastpngimageplugin-*'
+          path: dist
+          merge-multiple: true
+          skip-decompress: true
+      - name: Sign distributions for PyPI
+        run: |
+          python -m pip install pypi-attestations
+          python -m pypi_attestations sign dist/*.whl dist/*.tar.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pypi-attestations
+          path: dist/*.publish.attestation
+          if-no-files-found: error
