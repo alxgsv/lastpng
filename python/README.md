@@ -32,3 +32,8 @@ Use `pnginfo` for text and ancillary chunks, and the usual `icc_profile`,
 `transparency`, `dpi`, and `exif` save options. When an ICC profile is supplied,
 LastPNG preserves the input color family. The plugin rejects IHDR, PLTE, tRNS,
 IDAT, IEND, bKGD, hIST, and sBIT in `pnginfo`, since LastPNG selects the output representation.
+Raw `eXIf` and `iCCP` chunks in `pnginfo` raise `ValueError`. Pass EXIF data with
+`exif=` and the uncompressed ICC profile with `icc_profile=`.
+To preserve a unitless pixel aspect ratio or exact pixels-per-metre values, pass a single
+`pHYs` chunk in `pnginfo`. It is written before IDAT. Supplying both `pHYs` and `dpi` raises
+`ValueError`.

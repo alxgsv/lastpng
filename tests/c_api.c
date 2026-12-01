@@ -50,6 +50,10 @@ int main(void) {
     assert(memcmp(chunks.bytes + 4, "PLTE", 4) == 0);
     assert(memcmp(chunks.bytes + 4 + 12 + sizeof(palette), "tRNS", 4) == 0);
 
+    config.palette_len = 3;
+    assert(!lastpng_encoder_from_buffer(&config, pixels, sizeof(pixels), &error));
+    assert(strstr(error.message, "palette"));
+
     const uint8_t rgbx[] = {9, 9, 9, 0};
     config = (lastpng_config){.width = 1, .height = 1, .color = LASTPNG_RGB,
         .depth = 8, .layout = LASTPNG_RGBX, .level = 1, .preserve_color_space = 1};

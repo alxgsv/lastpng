@@ -199,7 +199,7 @@ impl<'a> Encoder<'a> {
     ) -> Result<Vec<u8>, Box<dyn Error>> {
         let source = self.source.view();
         let rows;
-        let image = if let Some(pixels) = &self.pixels {
+        let mut image = if let Some(pixels) = &self.pixels {
             rows = packed_rows(pixels, self.info.height as usize);
             RowImage {
                 rows: &rows,
@@ -207,12 +207,12 @@ impl<'a> Encoder<'a> {
                 color: self.info.color,
                 depth: self.info.depth,
                 palette: self.info.palette.as_deref(),
-                transparency: self.info.transparency.as_deref(),
                 ..source
             }
         } else {
             source
         };
+        image.transparency = self.info.transparency.as_deref();
         compress(&image, &source, self.level, model)
     }
 }

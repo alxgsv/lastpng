@@ -1,4 +1,5 @@
 import io
+import struct
 from unittest.mock import patch
 
 import PIL
@@ -92,6 +93,57 @@ def test_transparency():
     rgb = Image.new("RGB", (1, 1), (1, 2, 3))
     assert encode(rgb, transparency=(1, 2, 3)).convert("RGBA").getpixel((0, 0))[3] == 0
     assert encode(Image.new("L", (1, 1), 4), transparency=4).info["transparency"] == 4
+
+
+@pytest.mark.parametrize("index", [-1, 0, 255, 256])
+def test_palette_transparency_index_matches_pillow(index):
+    source = Image.frombytes("P", (2, 1), bytes([0, 255]))
+    source.putpalette(bytes(range(256)) * 3)
+    reference = io.BytesIO()
+    source.save(reference, format="PNG", transparency=index)
+    reference.seek(0)
+    assert encode(source, transparency=index).convert("RGBA").tobytes() == (
+        Image.open(reference).convert("RGBA").tobytes()
+    )
+
+
+@pytest.mark.parametrize("unit", [0, 1])
+def test_pnginfo_phys_preserves_payload_before_idat(unit):
+    info = PngImagePlugin.PngInfo()
+    payload = struct.pack(">IIB", 2, 3, unit)
+    info.add(b"pHYs", payload, after_idat=True)
+    fp = io.BytesIO()
+    Image.new("L", (1, 1)).save(fp, format="LASTPNG", pnginfo=info)
+    data = fp.getvalue()
+    assert data.index(b"IHDR") < data.index(b"pHYs" + payload) < data.index(b"IDAT")
+    assert data.count(b"pHYs") == 1
+
+
+@pytest.mark.parametrize(("payloads", "options"), [
+    ([bytes(8)], {}),
+    ([bytes(8) + b"\x02"], {}),
+    ([struct.pack(">IIB", 2**31, 1, 0)], {}),
+    ([bytes(9), bytes(9)], {}),
+    ([bytes(9)], {"dpi": (96, 96)}),
+])
+def test_reject_invalid_or_conflicting_phys_before_output(payloads, options):
+    info = PngImagePlugin.PngInfo()
+    for payload in payloads:
+        info.add(b"pHYs", payload)
+    fp = io.BytesIO()
+    with pytest.raises(ValueError, match="pHYs"):
+        Image.new("L", (1, 1)).save(fp, format="LASTPNG", pnginfo=info, **options)
+    assert fp.getvalue() == b""
+
+
+@pytest.mark.parametrize(("chunk", "option"), [(b"eXIf", "exif"), (b"iCCP", "icc_profile")])
+def test_pnginfo_requires_dedicated_metadata_option(chunk, option):
+    fp = io.BytesIO()
+    info = PngImagePlugin.PngInfo()
+    info.add(chunk, b"payload")
+    with pytest.raises(ValueError, match=f"{chunk.decode()}.*{option}"):
+        Image.new("RGB", (1, 1)).save(fp, format="LASTPNG", pnginfo=info)
+    assert fp.getvalue() == b""
 
 
 def test_reject_representation_chunk_before_output():

@@ -29,22 +29,35 @@ def _library():
 
 def _metadata(im, icc):
     before, after = [], []
-    single = {b"cHRM", b"cICP", b"gAMA", b"tIME", b"sRGB"}
+    single = {b"cHRM", b"cICP", b"gAMA", b"tIME", b"sRGB", b"pHYs"}
+    dpi = im.encoderinfo.get("dpi")
     if icc:
         before.append((b"iCCP", b"ICC Profile\0\0" + zlib.compress(icc)))
         single.remove(b"sRGB")
     info = im.encoderinfo.get("pnginfo")
     for chunk in info.chunks if info is not None else ():
         name, data = chunk[:2]
+        if name == b"eXIf":
+            raise ValueError("eXIf in pnginfo: pass EXIF data with exif=")
+        if name == b"iCCP":
+            raise ValueError("iCCP in pnginfo: pass the uncompressed ICC profile with icc_profile=")
         if name in {b"IHDR", b"PLTE", b"tRNS", b"IDAT", b"IEND", b"bKGD", b"hIST", b"sBIT"}:
             raise ValueError(f"LASTPNG cannot accept {name!r} in pnginfo")
+        if name == b"pHYs":
+            if dpi or name not in single:
+                raise ValueError("supply only one pHYs chunk or dpi")
+            if len(data) != 9:
+                raise ValueError("pHYs must contain 9 bytes")
+            x, y, unit = struct.unpack(">IIB", data)
+            if max(x, y) > 0x7fffffff or unit not in (0, 1):
+                raise ValueError("invalid pHYs dimensions or unit")
         if name in single:
             single.remove(name)
         elif name not in {b"tEXt", b"iTXt", b"zTXt", b"sPLT"} and not name[1:2].islower():
             continue
         dest = after if name[1:2].islower() and len(chunk) == 3 and chunk[2] else before
         dest.append((name, data))
-    if dpi := im.encoderinfo.get("dpi"):
+    if dpi:
         before.append((b"pHYs", struct.pack(">IIB", *(int(v / 0.0254 + 0.5) for v in dpi), 1)))
     if exif := im.encoderinfo.get("exif"):
         if isinstance(exif, Image.Exif):
@@ -131,9 +144,11 @@ def save(im, fp, filename):
         def write(context, data, size):
             nonlocal callback_error
             try:
-                # Give Python owned bytes, bounding the temporary copy for large IDATs.
                 buf = ffi.buffer(data, size)
+                # The sink may retain bytes after the native buffer expires.
+                # Slice in 64 KiB chunks to avoid copying a whole IDAT at once.
                 for start in range(0, size, 65536):
+                    # Like Pillow's PNG writer, assume write() accepts all bytes or raises.
                     fp.write(buf[start:start + 65536])
                 return 0
             except BaseException as exc:

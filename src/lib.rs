@@ -594,8 +594,10 @@ fn filter_rows<const SAMPLED: bool>(
             let scores = if SAMPLED && stride > 128 {
                 let mut total = [0; 5];
                 // Move two pixel-aligned windows across the row over eight scanlines.
+                let span = ((stride - 64) / bpp) as u64;
                 for i in 0..2 {
-                    let start = ((stride - 64) / bpp * (8 * i + y % 8) / 15) * bpp;
+                    let window = (8 * i + y % 8) as u64;
+                    let start = (span * window / 15) as usize * bpp;
                     let scores =
                         exact_scores(&row[start..start + 64], &prev[start..start + 64], bpp);
                     for (sum, score) in total.iter_mut().zip(scores) {
@@ -726,6 +728,306 @@ fn transparent_rgb(image: &RowImage<'_>) -> Option<(Vec<u8>, [u8; 6])> {
     Some((rgb, [0, key, 0, key, 0, key]))
 }
 
+fn row_bytes(
+    width: u32,
+    height: u32,
+    color: ColorType,
+    depth: BitDepth,
+    layout: PixelLayout,
+) -> Result<usize, Box<dyn Error>> {
+    if width > i32::MAX as u32 || height > i32::MAX as u32 {
+        return Err("PNG dimensions exceed the format limit".into());
+    }
+    let bits = match (layout, color, depth) {
+        (PixelLayout::Packed, _, _) => color.samples() * depth as usize,
+        (PixelLayout::Bilevel8, ColorType::Grayscale, BitDepth::One) => 8,
+        (PixelLayout::Gray16Le, ColorType::Grayscale, BitDepth::Sixteen) => 16,
+        (PixelLayout::Rgbx, ColorType::Rgb, BitDepth::Eight)
+        | (PixelLayout::Lxxa, ColorType::GrayscaleAlpha, BitDepth::Eight) => 32,
+        _ => {
+            return Err("pixel layout is incompatible with the PNG color type or bit depth".into());
+        }
+    };
+    Ok(usize::try_from(
+        (u64::from(width) * bits as u64).div_ceil(8),
+    )?)
+}
+
+fn packed_rows(pixels: &[u8], height: usize) -> Vec<&[u8]> {
+    pixels.chunks_exact(pixels.len() / height).collect()
+}
+
+fn prepare(
+    image: &RowImage<'_>,
+    options: EncoderOptions,
+) -> Result<(OutputInfo, Option<Vec<u8>>), Box<dyn Error>> {
+    let level = options.level;
+    match (image.color, image.depth) {
+        (ColorType::Indexed, BitDepth::Sixteen)
+        | (
+            ColorType::Rgb | ColorType::Rgba | ColorType::GrayscaleAlpha,
+            BitDepth::One | BitDepth::Two | BitDepth::Four,
+        ) => return Err("invalid PNG color type and bit depth".into()),
+        _ => (),
+    }
+    let entries = image.palette.map_or(0, |p| p.len() / 3);
+    if let Some(p) = image.palette {
+        if entries == 0
+            || entries > 256
+            || entries * 3 != p.len()
+            || matches!(
+                image.color,
+                ColorType::Grayscale | ColorType::GrayscaleAlpha
+            )
+        {
+            return Err("invalid PLTE for the pixel format".into());
+        }
+    }
+    if image.color == ColorType::Indexed && (entries == 0 || entries > (1 << image.depth as u8)) {
+        return Err("indexed PNG requires a palette that fits its depth".into());
+    }
+    if let Some(t) = image.transparency {
+        let valid = match image.color {
+            ColorType::Indexed => !t.is_empty() && t.len() <= entries,
+            ColorType::Grayscale => t.len() == 2,
+            ColorType::Rgb => t.len() == 6,
+            _ => false,
+        };
+        if !valid {
+            return Err("invalid tRNS for the pixel format".into());
+        }
+    }
+    let stride = row_bytes(
+        image.width,
+        image.height,
+        image.color,
+        image.depth,
+        PixelLayout::Packed,
+    )?;
+    let height = image.height as usize;
+    let input_stride = row_bytes(
+        image.width,
+        image.height,
+        image.color,
+        image.depth,
+        image.layout,
+    )?;
+    if stride == 0
+        || height == 0
+        || stride
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(height))
+            .is_none_or(|len| len > isize::MAX as usize)
+        || image.rows.len() != height
+        || image.rows.iter().any(|row| row.len() != input_stride)
+    {
+        return Err("pixel buffer does not match image dimensions".into());
+    }
+    if image.color == ColorType::Indexed && entries < (1 << image.depth as u8) {
+        let bits = image.depth as usize;
+        let mask = (1usize << bits) - 1;
+        for &row in image.rows {
+            let invalid = if bits == 8 {
+                row.iter().any(|&index| usize::from(index) >= entries)
+            } else {
+                let per_byte = 8 / bits;
+                (0..image.width as usize).any(|x| {
+                    let shift = 8 - bits * (1 + x % per_byte);
+                    let index = (usize::from(row[x / per_byte]) >> shift) & mask;
+                    index >= entries
+                })
+            };
+            if invalid {
+                return Err("pixel index exceeds the palette".into());
+            }
+        }
+    }
+    let reduced = reduce(image, options.preserve_color_space);
+    // Fastest sends the reduced raster directly to the filter pass.
+    if matches!(level, Level::Fastest)
+        && let Some((color, depth, pixels)) = reduced
+    {
+        let info = OutputInfo {
+            width: image.width,
+            height: image.height,
+            color,
+            depth,
+            palette: None,
+            transparency: None,
+        };
+        return Ok((info, Some(pixels)));
+    }
+    let reduced_rows;
+    let image = match &reduced {
+        Some((color, depth, pixels)) => RowImage {
+            color: *color,
+            depth: *depth,
+            layout: PixelLayout::Packed,
+            rows: {
+                reduced_rows = packed_rows(pixels, height);
+                &reduced_rows
+            },
+            palette: None,
+            transparency: None,
+            ..*image
+        },
+        None => *image,
+    };
+    let reduce_colors = !matches!(level, Level::Fastest);
+    let indexed = if reduce_colors
+        && !(matches!(
+            image.color,
+            ColorType::Grayscale | ColorType::GrayscaleAlpha
+        ) && (matches!(level, Level::Fast) || options.preserve_color_space))
+    {
+        palette::try_index(&image).or_else(|| {
+            if matches!(level, Level::Higher | Level::MaxEffort) {
+                palette::try_gray_background(&image)
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    let sorted = if (matches!(level, Level::Higher | Level::MaxEffort)
+        && image.color != ColorType::Grayscale)
+        || (matches!(level, Level::High) && image.color == ColorType::Indexed)
+    {
+        match &indexed {
+            Some(p) if p.depth == BitDepth::Eight => {
+                palette::sort_by_luma(&[&p.pixels], &p.colors, &p.alpha)
+            }
+            None if image.color == ColorType::Indexed && image.depth == BitDepth::Eight => {
+                palette::sort_by_luma(
+                    image.rows,
+                    image.palette.unwrap(),
+                    image.transparency.unwrap_or_default(),
+                )
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let indexed = sorted.or(indexed);
+    let keyed = if reduce_colors && indexed.is_none() {
+        transparent_rgb(&image)
+    } else {
+        None
+    };
+    let mut info = OutputInfo {
+        width: image.width,
+        height: image.height,
+        color: image.color,
+        depth: image.depth,
+        palette: image.palette.map(<[u8]>::to_vec),
+        transparency: image.transparency.map(<[u8]>::to_vec),
+    };
+    let pixels = if let Some(p) = indexed {
+        info.color = ColorType::Indexed;
+        info.depth = p.depth;
+        info.palette = Some(p.colors);
+        info.transparency = (!p.alpha.is_empty()).then_some(p.alpha);
+        Some(p.pixels)
+    } else if let Some((pixels, key)) = keyed {
+        info.color = ColorType::Rgb;
+        info.transparency = Some(key.to_vec());
+        Some(pixels)
+    } else {
+        reduced.map(|(_, _, pixels)| pixels)
+    };
+    if matches!(info.color, ColorType::Grayscale | ColorType::Rgb)
+        && let Some(key) = &mut info.transparency
+    {
+        let mask = u16::MAX >> (16 - info.depth as u8);
+        for sample in key.as_chunks_mut::<2>().0 {
+            *sample = (u16::from_be_bytes(*sample) & mask).to_be_bytes();
+        }
+    }
+    Ok((info, pixels))
+}
+
+fn compress(
+    image: &RowImage<'_>,
+    source: &RowImage<'_>,
+    level: Level,
+    model: impl FnOnce(&RowImage<'_>, &RowImage<'_>, usize, usize) -> Option<Vec<u8>>,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let height = image.height as usize;
+    let stride = row_bytes(
+        image.width,
+        image.height,
+        image.color,
+        image.depth,
+        PixelLayout::Packed,
+    )?;
+    let bpp = (image.color.samples() * image.depth as usize).div_ceil(8);
+    let use_none = row_model::fixed_filter(image);
+    let predicted = if matches!(level, Level::MaxEffort) {
+        model(image, source, stride, bpp)
+    } else {
+        None
+    };
+    let compressed = if let Some(stream) = predicted {
+        stream
+    } else {
+        match level {
+            Level::Fastest => {
+                let filter = if prefer_sub(image.layout, image.rows, stride, height, bpp) {
+                    1
+                } else {
+                    2
+                };
+                compress_fastest(image, stride, bpp, filter)
+            }
+            Level::Fast => {
+                let filtered =
+                    filter_rows::<true>(image.layout, image.rows, stride, bpp, &vec![0; stride]);
+                if filtered.len() <= 512 {
+                    tiny::compress(&filtered, stride + 1, bpp)
+                } else {
+                    row_deflate::compress(&filtered, stride + 1, 1)?
+                }
+            }
+            Level::Balanced | Level::High | Level::Higher | Level::MaxEffort => {
+                let fixed = if use_none {
+                    Some(0)
+                } else {
+                    probe_fixed(image, stride, bpp)
+                };
+                let mut filtered = match fixed {
+                    Some(filter) => fixed_rows(image.layout, image.rows, stride, bpp, filter, None),
+                    None => filter_rows::<false>(
+                        image.layout,
+                        image.rows,
+                        stride,
+                        bpp,
+                        &vec![0; stride],
+                    ),
+                };
+                if !matches!(level, Level::Balanced) && fixed != Some(0) {
+                    refine_filters(image, stride, bpp, &mut filtered, level);
+                }
+                if !matches!(level, Level::Balanced)
+                    && image.color == ColorType::Rgba
+                    && image.depth == BitDepth::Eight
+                {
+                    filter_transparent_rgb(image.rows, stride, &mut filtered);
+                }
+                let effort = match level {
+                    Level::Balanced => 5,
+                    Level::High => 8,
+                    Level::MaxEffort => 11,
+                    _ => 10,
+                };
+                row_deflate::compress(&filtered, stride + 1, effort)?
+            }
+        }
+    };
+    Ok(compressed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -796,6 +1098,36 @@ mod tests {
     }
 
     #[test]
+    fn transparency_keys_use_only_the_sample_bits() {
+        use BitDepth::{Eight, Four, One, Sixteen, Two};
+        use ColorType::{Grayscale, Indexed, Rgb};
+        let cases: &[(ColorType, BitDepth, &[u8], &[u8])] = &[
+            (Grayscale, One, &[0xff, 0xfe], &[0, 0]),
+            (Grayscale, Two, &[0xff, 0xfe], &[0, 2]),
+            (Grayscale, Four, &[0xff, 0xfe], &[0, 14]),
+            (Grayscale, Eight, &[1, 0], &[0, 0]),
+            (Rgb, Eight, &[1, 0, 2, 17, 3, 255], &[0, 0, 0, 17, 0, 255]),
+            (Grayscale, Sixteen, &[0xab, 0xcd], &[0xab, 0xcd]),
+            (Indexed, One, &[0xfe], &[0xfe]),
+        ];
+        for &(color, depth, key, expected) in cases {
+            let mut format = PixelFormat::new(color, depth, PixelLayout::Packed);
+            if color == Indexed {
+                format.palette = Some(&[0, 0, 0]);
+            }
+            format.transparency = Some(key);
+            let len = (color.samples() * depth as usize).div_ceil(8);
+            let enc = Encoder::from_buffer(1, 1, format, &[0; 6][..len], Level::Fastest).unwrap();
+            assert_eq!(enc.output_info().transparency.as_deref(), Some(expected));
+            let mut png = Vec::new();
+            enc.write_png(&mut png).unwrap();
+            // Inspect the raw chunk because decoders can mask unused bits themselves.
+            let offset = png.windows(4).position(|kind| kind == b"tRNS").unwrap() + 4;
+            assert_eq!(&png[offset..offset + expected.len()], expected);
+        }
+    }
+
+    #[test]
     fn preserve_color_space_keeps_icc_family_at_every_level() {
         let gray = [63, 127].repeat(128);
         let rgba: Vec<_> = gray.iter().flat_map(|&v| [v, v, v, 255]).collect();
@@ -831,6 +1163,23 @@ mod tests {
                     (ColorType::Grayscale, depth)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn indexed_rows_require_palette_entries_for_pixels_but_allow_padding_bits() {
+        for (depth, width, valid, invalid) in [
+            (BitDepth::One, 9, 0x7f, 0xff),
+            (BitDepth::Two, 5, 0x3f, 0x7f),
+            (BitDepth::Four, 3, 0x0f, 0x1f),
+            (BitDepth::Eight, 2, 0x00, 0x01),
+        ] {
+            let mut format = PixelFormat::new(ColorType::Indexed, depth, PixelLayout::Packed);
+            format.palette = Some(&[20, 40, 60]);
+            let pixels = [0, valid, 0, valid];
+            assert!(Encoder::from_buffer(width, 2, format, &pixels, Level::Fastest).is_ok());
+            let rows: &[&[u8]] = &[&[0, valid], &[0, invalid]];
+            assert!(Encoder::from_rows(width, 2, format, rows, Level::Fastest).is_err());
         }
     }
 
@@ -1275,277 +1624,4 @@ mod tests {
             .is_none()
         );
     }
-}
-
-fn row_bytes(
-    width: u32,
-    height: u32,
-    color: ColorType,
-    depth: BitDepth,
-    layout: PixelLayout,
-) -> Result<usize, Box<dyn Error>> {
-    if width > i32::MAX as u32 || height > i32::MAX as u32 {
-        return Err("PNG dimensions exceed the format limit".into());
-    }
-    let bits = match (layout, color, depth) {
-        (PixelLayout::Packed, _, _) => color.samples() * depth as usize,
-        (PixelLayout::Bilevel8, ColorType::Grayscale, BitDepth::One) => 8,
-        (PixelLayout::Gray16Le, ColorType::Grayscale, BitDepth::Sixteen) => 16,
-        (PixelLayout::Rgbx, ColorType::Rgb, BitDepth::Eight)
-        | (PixelLayout::Lxxa, ColorType::GrayscaleAlpha, BitDepth::Eight) => 32,
-        _ => {
-            return Err("pixel layout is incompatible with the PNG color type or bit depth".into());
-        }
-    };
-    Ok(usize::try_from(
-        (u64::from(width) * bits as u64).div_ceil(8),
-    )?)
-}
-
-fn packed_rows(pixels: &[u8], height: usize) -> Vec<&[u8]> {
-    pixels.chunks_exact(pixels.len() / height).collect()
-}
-
-fn prepare(
-    image: &RowImage<'_>,
-    options: EncoderOptions,
-) -> Result<(OutputInfo, Option<Vec<u8>>), Box<dyn Error>> {
-    let level = options.level;
-    match (image.color, image.depth) {
-        (ColorType::Indexed, BitDepth::Sixteen)
-        | (
-            ColorType::Rgb | ColorType::Rgba | ColorType::GrayscaleAlpha,
-            BitDepth::One | BitDepth::Two | BitDepth::Four,
-        ) => return Err("invalid PNG color type and bit depth".into()),
-        _ => (),
-    }
-    let entries = image.palette.map_or(0, |p| p.len() / 3);
-    if let Some(p) = image.palette {
-        if entries == 0
-            || entries > 256
-            || entries * 3 != p.len()
-            || matches!(
-                image.color,
-                ColorType::Grayscale | ColorType::GrayscaleAlpha
-            )
-        {
-            return Err("invalid PLTE for the pixel format".into());
-        }
-    }
-    if image.color == ColorType::Indexed && (entries == 0 || entries > (1 << image.depth as u8)) {
-        return Err("indexed PNG requires a palette that fits its depth".into());
-    }
-    if let Some(t) = image.transparency {
-        let valid = match image.color {
-            ColorType::Indexed => !t.is_empty() && t.len() <= entries,
-            ColorType::Grayscale => t.len() == 2,
-            ColorType::Rgb => t.len() == 6,
-            _ => false,
-        };
-        if !valid {
-            return Err("invalid tRNS for the pixel format".into());
-        }
-    }
-    let stride = row_bytes(
-        image.width,
-        image.height,
-        image.color,
-        image.depth,
-        PixelLayout::Packed,
-    )?;
-    let height = image.height as usize;
-    let input_stride = row_bytes(
-        image.width,
-        image.height,
-        image.color,
-        image.depth,
-        image.layout,
-    )?;
-    if stride == 0
-        || height == 0
-        || stride
-            .checked_add(1)
-            .and_then(|n| n.checked_mul(height))
-            .is_none_or(|len| len > isize::MAX as usize)
-        || image.rows.len() != height
-        || image.rows.iter().any(|row| row.len() != input_stride)
-    {
-        return Err("pixel buffer does not match image dimensions".into());
-    }
-    let reduced = reduce(image, options.preserve_color_space);
-    // Fastest sends the reduced raster directly to the filter pass.
-    if matches!(level, Level::Fastest)
-        && let Some((color, depth, pixels)) = reduced
-    {
-        let info = OutputInfo {
-            width: image.width,
-            height: image.height,
-            color,
-            depth,
-            palette: None,
-            transparency: None,
-        };
-        return Ok((info, Some(pixels)));
-    }
-    let reduced_rows;
-    let image = match &reduced {
-        Some((color, depth, pixels)) => RowImage {
-            color: *color,
-            depth: *depth,
-            layout: PixelLayout::Packed,
-            rows: {
-                reduced_rows = packed_rows(pixels, height);
-                &reduced_rows
-            },
-            palette: None,
-            transparency: None,
-            ..*image
-        },
-        None => *image,
-    };
-    let reduce_colors = !matches!(level, Level::Fastest);
-    let indexed = if reduce_colors
-        && !(matches!(
-            image.color,
-            ColorType::Grayscale | ColorType::GrayscaleAlpha
-        ) && (matches!(level, Level::Fast) || options.preserve_color_space))
-    {
-        palette::try_index(&image).or_else(|| {
-            if matches!(level, Level::Higher | Level::MaxEffort) {
-                palette::try_gray_background(&image)
-            } else {
-                None
-            }
-        })
-    } else {
-        None
-    };
-    let sorted = if (matches!(level, Level::Higher | Level::MaxEffort)
-        && image.color != ColorType::Grayscale)
-        || (matches!(level, Level::High) && image.color == ColorType::Indexed)
-    {
-        match &indexed {
-            Some(p) if p.depth == BitDepth::Eight => {
-                palette::sort_by_luma(&[&p.pixels], &p.colors, &p.alpha)
-            }
-            None if image.color == ColorType::Indexed && image.depth == BitDepth::Eight => {
-                palette::sort_by_luma(
-                    image.rows,
-                    image.palette.unwrap(),
-                    image.transparency.unwrap_or_default(),
-                )
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let indexed = sorted.or(indexed);
-    let keyed = if reduce_colors && indexed.is_none() {
-        transparent_rgb(&image)
-    } else {
-        None
-    };
-    let mut info = OutputInfo {
-        width: image.width,
-        height: image.height,
-        color: image.color,
-        depth: image.depth,
-        palette: image.palette.map(<[u8]>::to_vec),
-        transparency: image.transparency.map(<[u8]>::to_vec),
-    };
-    let pixels = if let Some(p) = indexed {
-        info.color = ColorType::Indexed;
-        info.depth = p.depth;
-        info.palette = Some(p.colors);
-        info.transparency = (!p.alpha.is_empty()).then_some(p.alpha);
-        Some(p.pixels)
-    } else if let Some((pixels, key)) = keyed {
-        info.color = ColorType::Rgb;
-        info.transparency = Some(key.to_vec());
-        Some(pixels)
-    } else {
-        reduced.map(|(_, _, pixels)| pixels)
-    };
-    Ok((info, pixels))
-}
-
-fn compress(
-    image: &RowImage<'_>,
-    source: &RowImage<'_>,
-    level: Level,
-    model: impl FnOnce(&RowImage<'_>, &RowImage<'_>, usize, usize) -> Option<Vec<u8>>,
-) -> Result<Vec<u8>, Box<dyn Error>> {
-    let height = image.height as usize;
-    let stride = row_bytes(
-        image.width,
-        image.height,
-        image.color,
-        image.depth,
-        PixelLayout::Packed,
-    )?;
-    let bpp = (image.color.samples() * image.depth as usize).div_ceil(8);
-    let use_none = row_model::fixed_filter(image);
-    let predicted = if matches!(level, Level::MaxEffort) {
-        model(image, source, stride, bpp)
-    } else {
-        None
-    };
-    let compressed = if let Some(stream) = predicted {
-        stream
-    } else {
-        match level {
-            Level::Fastest => {
-                let filter = if prefer_sub(image.layout, image.rows, stride, height, bpp) {
-                    1
-                } else {
-                    2
-                };
-                compress_fastest(image, stride, bpp, filter)
-            }
-            Level::Fast => {
-                let filtered =
-                    filter_rows::<true>(image.layout, image.rows, stride, bpp, &vec![0; stride]);
-                if filtered.len() <= 512 {
-                    tiny::compress(&filtered, stride + 1, bpp)
-                } else {
-                    row_deflate::compress(&filtered, stride + 1, 1)?
-                }
-            }
-            Level::Balanced | Level::High | Level::Higher | Level::MaxEffort => {
-                let fixed = if use_none {
-                    Some(0)
-                } else {
-                    probe_fixed(image, stride, bpp)
-                };
-                let mut filtered = match fixed {
-                    Some(filter) => fixed_rows(image.layout, image.rows, stride, bpp, filter, None),
-                    None => filter_rows::<false>(
-                        image.layout,
-                        image.rows,
-                        stride,
-                        bpp,
-                        &vec![0; stride],
-                    ),
-                };
-                if !matches!(level, Level::Balanced) && fixed != Some(0) {
-                    refine_filters(image, stride, bpp, &mut filtered, level);
-                }
-                if !matches!(level, Level::Balanced)
-                    && image.color == ColorType::Rgba
-                    && image.depth == BitDepth::Eight
-                {
-                    filter_transparent_rgb(image.rows, stride, &mut filtered);
-                }
-                let effort = match level {
-                    Level::Balanced => 5,
-                    Level::High => 8,
-                    Level::MaxEffort => 11,
-                    _ => 10,
-                };
-                row_deflate::compress(&filtered, stride + 1, effort)?
-            }
-        }
-    };
-    Ok(compressed)
 }
