@@ -34,7 +34,8 @@ with ZipFile(wheel) as archive, tempfile.TemporaryDirectory() as directory:
 
             with pefile.PE(path) as binary:
                 assert platform == "win_amd64" and binary.FILE_HEADER.Machine == 0x8664
-                system = {"kernel32.dll", "ntdll.dll", "advapi32.dll", "bcrypt.dll", "userenv.dll", "ws2_32.dll"}
+                system = {"kernel32.dll", "ntdll.dll", "advapi32.dll", "bcrypt.dll", "bcryptprimitives.dll",
+                          "userenv.dll", "ws2_32.dll"}
                 for entry in (getattr(binary, "DIRECTORY_ENTRY_IMPORT", []) +
                               getattr(binary, "DIRECTORY_ENTRY_DELAY_IMPORT", [])):
                     dependency = entry.dll.decode().lower()
@@ -58,7 +59,7 @@ with ZipFile(wheel) as archive, tempfile.TemporaryDirectory() as directory:
             assert ("AArch64" if platform.endswith("aarch64") else "Advanced Micro Devices X86-64") in header
             dynamic = subprocess.check_output(["readelf", "-d", path], text=True)
             system = {"libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0", "librt.so.1", "libgcc_s.so.1",
-                      "libc.musl-x86_64.so.1", "libc.musl-aarch64.so.1"}
+                      "libc.musl-x86_64.so.1", "libc.musl-aarch64.so.1", "ld-linux-x86-64.so.2"}
             for line in dynamic.splitlines():
                 if "(NEEDED)" in line:
                     dependency = line.split("[", 1)[1].split("]", 1)[0]

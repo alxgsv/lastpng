@@ -212,7 +212,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.10', '3.11', '3.13', '3.14']
+        python: ['3.10', '3.11', '3.13', '3.14', '3.15', '3.15t']
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -226,5 +226,5 @@ jobs:
           skip-decompress: true
       - name: Test installed wheel
         run: |
-          python -m pip install --only-binary=:all: pytest 'Pillow==13.0.0' wheels/*.whl
+          python -m pip install --only-binary=:all: pytest wheels/*.whl
           python -m pytest -q -p no:cacheprovider python/tests

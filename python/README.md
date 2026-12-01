@@ -1,10 +1,24 @@
 # LastPNG for Pillow
 
-Read and write PNG images in Pillow with Rust decoding and LastPNG compression.
+LastPNG adds an alternative PNG encoder and decoder to Pillow: LastPNG compression
+for saving images and the Rust `png` decoder for reading PNG and APNG files.
+Use it through the usual Pillow API, either selecting LastPNG when saving or
+registering it as the default PNG handler. Pillow continues to handle palettes,
+metadata, and animation composition.
+
+## Installation
+
+Requires Python 3.10 or newer and Pillow 11 through 13.0.0. See the compatibility
+details below for the Pillow versions supported by the native decoder.
 
 ```sh
 pip install LastPNGImagePlugin
 ```
+
+Platform wheels include both native libraries and require no separate installation
+of libdeflate or the Windows VC Redistributable.
+
+## Usage
 
 ```python
 from PIL import Image
@@ -30,56 +44,53 @@ LastPNGImagePlugin.register_as_default(encoder=False)
 ```
 
 Choose a compression level from 1 (fastest) to 6 (experimental, highest effort).
-The default is 3. The encoder supports single images in modes `1`, `L`, `I;16`,
-`P`, `RGB`, `LA`, and `RGBA`. Platform wheels bundle the encoder and decoder. Building
-from source requires a Rust toolchain and a C compiler.
+The default is 3.
 
-To install from a repository checkout, run `python -m pip install ./python` from
-the repository root.
+### Save options
 
-GitHub Actions builds wheels on every push: manylinux 2.28 and musllinux 1.2 for
-x86_64 and ARM64, macOS 11 universal2, and Windows x64 (MSVC). Each wheel contains both native libraries,
-including the encoder's vendored libdeflate. The checks verify binary architecture,
-private exports, dynamic dependencies, and loading without Pillow or CFFI.
-Each platform is tested with all supported Pillow versions on CPython 3.12.
-CPython 3.10, 3.11, 3.13, and 3.14 are also tested with Pillow 13.0.0.
-Wheels are retained as workflow artifacts; publishing remains manual.
-Windows wheels statically link the C runtime and require no separate VC Redistributable.
-All platforms build wheels from the same sdist, produced once at the start of the workflow.
+Use `pnginfo` for text and ancillary chunks, and the usual `icc_profile`,
+`transparency`, `dpi`, and `exif` save options. When an ICC profile is supplied,
+LastPNG preserves the input color family.
 
-To build a universal2 wheel locally, install both Rust targets and run:
+The plugin rejects IHDR, PLTE, tRNS, IDAT, IEND, bKGD, hIST, and sBIT in `pnginfo`,
+since LastPNG selects the output representation. Raw `eXIf` and `iCCP` chunks in
+`pnginfo` raise `ValueError`. Pass EXIF data with `exif=` and the uncompressed ICC
+profile with `icc_profile=`.
 
-```sh
-rustup target add aarch64-apple-darwin x86_64-apple-darwin
-ARCHFLAGS='-arch arm64 -arch x86_64' MACOSX_DEPLOYMENT_TARGET=11.0 \
-    python -m pip wheel --no-deps --wheel-dir wheels ./python
-```
+To preserve a unitless pixel aspect ratio or exact pixels-per-metre values, pass a
+single `pHYs` chunk in `pnginfo`. It is written before IDAT. Supplying both `pHYs`
+and `dpi` raises `ValueError`.
 
-The plugin reads pixel rows directly, so keep the image unchanged until `save()` returns.
-Serialize loading, seeking, and pixel access on the same image object.
+HDR `mDCV` and `cLLI` chunks supplied through `pnginfo` are preserved before PLTE
+and IDAT. Each is accepted once, with payload lengths of 24 and 8 bytes respectively.
+An `mDCV` chunk requires an accompanying `cICP` chunk, in either input order.
 
-## Compatibility
+## Limitations and behavior
+
+### Formats and compatibility
+
+The encoder saves single images in modes `1`, `L`, `I;16`, `P`, `RGB`, `LA`, and
+`RGBA`. The decoder reads static PNGs, Adam7 interlaced images, and APNG frames.
 
 On CPython, the plugin supports Pillow versions 11.0.0, 11.1.0, 11.2.1, 11.3.0,
-12.0.0, 12.1.0, 12.1.1, 12.2.0, 12.3.0, and 13.0.0.
+12.0.0, 12.1.0, 12.1.1, 12.2.0, 12.3.0, and 13.0.0. Pillow ABIs outside this list
+use Pillow's built-in decoder.
 
-Pillow handles palettes and metadata. Rust decodes PNG images and APNG frames;
-Pillow handles animation timing, seeking, blending, and disposal. A Rust Reader
-reads APNG data from the Python stream as needed, buffering input in 8 KiB blocks,
-and decodes successive frames directly into Pillow. A shared buffer retains the
-current frame's compressed bytes and intervening metadata until both readers
-have passed them, then releases them in batches. Forward playback reads the
-underlying frame data once, including gzip streams. Large pre-image headers can
-be reread when initializing Rust instead of being retained in memory. Replay
-storage is disabled after the final frame. There is no whole-animation snapshot
-or preliminary search for IEND or EOF. Rewinding or retrying a native decode after
-an error recreates the Reader and rereads the stream. If Pillow raises while
-processing metadata, transitioning between frames, or composing a frame, subsequent load and pixel access raise
-an error requiring the image to be reopened. The file must remain open while more
-frames are needed. Verification uses the original stream directly.
-Pillow ABIs outside the compatibility list use
-Pillow's built-in decoder. Pillow's animation compositor limitations still apply,
-including unsupported `I;16` frame blending with `OP_OVER`.
+### Image access and animation
+
+The plugin reads pixel rows directly, so keep the image unchanged until `save()`
+returns. Serialize loading, seeking, and pixel access on the same image object.
+
+APNG frames are decoded on demand without reading the whole animation into memory
+or scanning ahead for IEND or EOF. Forward playback reads frame data once, including
+gzip streams; large headers can be reread during decoder initialization. Rewinding
+or retrying a native decode after an error rereads the stream. Keep the file open
+while more frames are needed. Verification uses the original stream directly.
+
+Pillow handles animation timing, seeking, blending, and disposal. Its compositor
+limitations still apply, including unsupported `I;16` frame blending with `OP_OVER`.
+If Pillow raises while processing metadata, transitioning between frames, or
+composing a frame, subsequent loading and pixel access require reopening the image.
 
 ### Damaged PNGs
 
@@ -103,17 +114,22 @@ and the plugin requires a readable chunk header after frame data; Pillow can
 accept some of these files during `load()`. APNG fdAT CRC errors are accepted by
 Rust png's default ancillary-chunk policy, as they are by Pillow's decoder.
 
-## Save options
+## Building from source
 
-Use `pnginfo` for text and ancillary chunks, and the usual `icc_profile`,
-`transparency`, `dpi`, and `exif` save options. When an ICC profile is supplied,
-LastPNG preserves the input color family. The plugin rejects IHDR, PLTE, tRNS,
-IDAT, IEND, bKGD, hIST, and sBIT in `pnginfo`, since LastPNG selects the output representation.
-Raw `eXIf` and `iCCP` chunks in `pnginfo` raise `ValueError`. Pass EXIF data with
-`exif=` and the uncompressed ICC profile with `icc_profile=`.
-To preserve a unitless pixel aspect ratio or exact pixels-per-metre values, pass a single
-`pHYs` chunk in `pnginfo`. It is written before IDAT. Supplying both `pHYs` and `dpi` raises
-`ValueError`.
-HDR `mDCV` and `cLLI` chunks supplied through `pnginfo` are preserved before PLTE
-and IDAT. Each is accepted once, with payload lengths of 24 and 8 bytes respectively.
-An `mDCV` chunk requires an accompanying `cICP` chunk, in either input order.
+A Rust toolchain and a C compiler are required. Run these commands from the
+repository root.
+
+To install directly from the checkout:
+
+```sh
+python -m pip install ./python
+```
+
+To build a source distribution and a wheel:
+
+```sh
+python -m pip install build
+python -m build ./python
+```
+
+The packages are written to `python/dist/`.
