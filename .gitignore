@@ -1,3 +1,4 @@
 /target/
 /python/dist/
+/python/decoder/target/
 __pycache__

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "LastPNGImagePlugin"
-version = "0.1.0"
+version = "0.2.0"
 description = "A vibe-coded, blazingly fast PNG compressor for Pillow"
 readme = "README.md"
 license = "MIT"
@@ -19,7 +19,15 @@ sources = ["src"]
 [tool.hatch.build.targets.wheel.hooks.custom]
 
 [tool.hatch.build.targets.sdist]
-include = ["/src", "/tests", "/pyproject.toml", "/hatch_build.py"]
+include = [
+    "/src",
+    "/tests",
+    "/decoder/src",
+    "/decoder/Cargo.toml",
+    "/decoder/Cargo.lock",
+    "/pyproject.toml",
+    "/hatch_build.py",
+]
 
 [tool.hatch.build.targets.sdist.force-include]
 "../Cargo.toml" = "rust/Cargo.toml"

@@ -1,12 +1,98 @@
 import io
 import struct
+import zlib
 from unittest.mock import patch
 
 import PIL
 import pytest
-from PIL import Image, PngImagePlugin
+from PIL import Image, ImageFile, PngImagePlugin
 
-import LastPNGImagePlugin  # noqa: F401 -- registers LASTPNG
+import LastPNGImagePlugin
+
+
+@pytest.fixture
+def rust_decoder():
+    with patch.dict(Image.OPEN), patch.dict(Image.DECODERS):
+        LastPNGImagePlugin.register_as_default(encoder=False)
+        yield
+
+
+def test_register_as_default_optionally_enables_png_saves(tmp_path):
+    source = Image.new("RGB", (3, 2), (12, 34, 56))
+    with patch.dict(Image.OPEN), patch.dict(Image.DECODERS), patch.dict(Image.SAVE):
+        with patch.object(LastPNGImagePlugin, "_library", wraps=LastPNGImagePlugin._library) as library:
+            path = tmp_path / "image.png"
+            source.save(path)
+            with Image.open(path) as decoded:
+                decoded.load()
+            library.assert_not_called()
+            LastPNGImagePlugin.register_as_default(encoder=False)
+            source.save(path)
+            library.assert_not_called()
+            LastPNGImagePlugin.register_as_default()
+            source.save(path)
+            library.assert_called_once_with()
+            with Image.open(path) as decoded:
+                assert decoded.tobytes() == source.tobytes()
+
+
+@pytest.mark.parametrize("allow_truncated", [False, True])
+def test_static_png_uses_rust_unless_truncated_loading_is_enabled(rust_decoder, monkeypatch, allow_truncated):
+    source = Image.new("RGB", (3, 2), (12, 34, 56))
+    fp = io.BytesIO()
+    source.save(fp, format="PNG")
+    fp.seek(0)
+    monkeypatch.setattr(ImageFile, "LOAD_TRUNCATED_IMAGES", allow_truncated)
+    with patch.object(LastPNGImagePlugin, "_library", wraps=LastPNGImagePlugin._library) as library:
+        with Image.open(fp) as decoded:
+            assert decoded.tobytes() == source.tobytes()
+    if allow_truncated:
+        library.assert_not_called()
+    else:
+        library.assert_called_once_with("lastpng_decoder")
+
+
+@pytest.mark.parametrize("adam7", [False, True])
+def test_open_decodes_split_idat_and_reads_trailing_metadata(rust_decoder, adam7):
+    # Four grayscale pixels per row. Passes 2, 3 and 5 are empty at this size.
+    raw = bytes([0, 1, 0, 3, 0, 2, 4, 0, 5, 6, 7, 8]) if adam7 else bytes(
+        [0, 1, 2, 3, 4, 0, 5, 6, 7, 8]
+    )
+    compressed = zlib.compress(raw)
+    fp = io.BytesIO()
+    fp.write(b"\x89PNG\r\n\x1a\n")
+    for kind, data in [
+        (b"IHDR", struct.pack(">IIBBBBB", 4, 2, 8, 0, 0, 0, adam7)),
+        (b"IDAT", compressed[:3]), (b"IDAT", compressed[3:]),
+        (b"tEXt", b"author\0Ada"), (b"IEND", b""),
+    ]:
+        PngImagePlugin.putchunk(fp, kind, data)
+    fp.seek(0)
+    with Image.open(fp) as decoded:
+        assert decoded.format == "PNG"
+        assert decoded.tobytes() == bytes(range(1, 9))
+        assert decoded.info["author"] == "Ada"
+
+
+def test_open_reports_corrupt_idat_on_load(rust_decoder):
+    fp = io.BytesIO()
+    Image.new("RGB", (3, 2)).save(fp, format="PNG")
+    data = bytearray(fp.getvalue())
+    data[data.index(b"IDAT") + 4] = 0
+    with Image.open(io.BytesIO(data)) as decoded, pytest.raises(OSError):
+        decoded.load()
+
+
+def test_animated_png_keeps_pillow_frame_seeking(rust_decoder):
+    frames = [Image.new("RGBA", (3, 2), color) for color in ("red", "blue")]
+    fp = io.BytesIO()
+    frames[0].save(fp, format="PNG", save_all=True, append_images=frames[1:])
+    fp.seek(0)
+    with Image.open(fp) as decoded:
+        assert decoded.n_frames == 2
+        for i in (0, 1, 0):
+            decoded.seek(i)
+            assert decoded.tobytes() == frames[i].tobytes()
 
 
 def encode(image, **options):

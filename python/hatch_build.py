@@ -19,6 +19,10 @@ class LastPngBuild(BuildHookInterface):
         ffi = FFI()
         ffi.cdef(header[header.index("typedef struct"):header.rindex("#ifdef __cplusplus")])
         ffi.cdef("""
+            int lastpng_decode_pillow_rows(const uint8_t *data, size_t len,
+                uint8_t *const *rows, uint32_t width, uint32_t height, size_t stride,
+                char error[256]);
+
             typedef struct {
                 char mode[7];
                 int type, depth, bands, xsize, ysize;
@@ -38,15 +42,17 @@ class LastPngBuild(BuildHookInterface):
         ffi.set_source("_lastpng._abi", None)
         ffi.emit_python_code(str(bindings))
 
-        artifacts = subprocess.check_output(
-            ["cargo", "build", "--lib", "--release", "--locked", "--message-format=json-render-diagnostics"],
-            cwd=rust, text=True,
-        )
-        library = next(
-            Path(path) for item in map(json.loads, artifacts.splitlines())
-            if item["reason"] == "compiler-artifact" and item["target"]["name"] == "lastpng"
-            for path in item["filenames"] if Path(path).suffix in {".dylib", ".so", ".dll"}
-        )
+        for crate, name in [(rust, "lastpng"), (root / "decoder", "lastpng_decoder")]:
+            artifacts = subprocess.check_output(
+                ["cargo", "build", "--lib", "--release", "--locked", "--message-format=json-render-diagnostics"],
+                cwd=crate, text=True,
+            )
+            library = next(
+                Path(path) for item in map(json.loads, artifacts.splitlines())
+                if item["reason"] == "compiler-artifact" and item["target"]["name"] == name
+                for path in item["filenames"] if Path(path).suffix in {".dylib", ".so", ".dll"}
+            )
+            build_data["force_include"][str(library)] = f"_lastpng/{library.name}"
         plat = sysconfig.get_platform().replace("-", "_").replace(".", "_")
         if sys.platform == "darwin":
             target = subprocess.check_output(["rustc", "--print", "deployment-target"], cwd=rust, text=True)
@@ -55,7 +61,6 @@ class LastPngBuild(BuildHookInterface):
         build_data["pure_python"] = False
         build_data["tag"] = f"py3-none-{plat}"
         build_data["force_include"][str(bindings)] = "_lastpng/_abi.py"
-        build_data["force_include"][str(library)] = f"_lastpng/{library.name}"
 
     def finalize(self, version, build_data, artifact_path):
         self.generated.cleanup()

@@ -1,4 +1,4 @@
-"""Import to register the single-image LASTPNG save format with Pillow."""
+"""Import for LASTPNG saves. Call register_as_default() to use the Rust PNG decoder."""
 
 import ctypes
 import struct
@@ -8,7 +8,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import PIL
-from PIL import Image, PngImagePlugin
+from PIL import Image, ImageFile, PngImagePlugin
 
 from _lastpng import _abi
 from _lastpng._abi import ffi
@@ -21,10 +21,60 @@ _LAYOUTS = {
 }
 
 
-@lru_cache(maxsize=1)
-def _library():
-    name = {"darwin": "liblastpng.dylib", "win32": "lastpng.dll"}.get(sys.platform, "liblastpng.so")
+@lru_cache(maxsize=2)
+def _library(stem="lastpng"):
+    name = {"darwin": f"lib{stem}.dylib", "win32": f"{stem}.dll"}.get(sys.platform, f"lib{stem}.so")
     return ffi.dlopen(str(Path(_abi.__file__).with_name(name)))
+
+
+def _raster(capsule, layout, size):
+    get_pointer = ctypes.pythonapi.PyCapsule_GetPointer
+    get_pointer.argtypes = (ctypes.py_object, ctypes.c_char_p)
+    get_pointer.restype = ctypes.c_void_p
+    raster = ffi.cast(layout, get_pointer(capsule, b"Pillow Imaging"))
+    if (raster.xsize, raster.ysize) != size or raster.image == ffi.NULL:
+        raise OSError("unexpected Pillow raster layout")
+    return raster
+
+
+class _PngDecoder(ImageFile.PyDecoder):
+    _pulls_fd = True
+
+    def decode(self, buffer):
+        # The tile offset is the start of the first IDAT payload. Bound the
+        # input at the next chunk header, even for a PNG embedded in a stream.
+        fp = self.fd
+        fp.seek(-8, 1)
+        length, name = struct.unpack(">I4s", ImageFile._safe_read(fp, 8))
+        if name != b"IDAT":
+            raise OSError("missing PNG image data")
+        while name == b"IDAT":
+            fp.seek(length + 4, 1)
+            length, name = struct.unpack(">I4s", ImageFile._safe_read(fp, 8))
+        end = fp.tell()
+        fp.seek(0)
+        data = ImageFile._safe_read(fp, end)
+        # Pillow's load_end starts at the final IDAT CRC and reads trailing metadata.
+        fp.seek(end - 12)
+        capsule = self.im.ptr
+        raster = _raster(capsule, _LAYOUTS[PIL.__version__], self.im.size)
+        pixel_bytes = {"1": 1, "P": 1, "L": 1, "I;16": 2, "RGB": 4, "RGBA": 4, "LA": 4}
+        error = ffi.new("char[256]")
+        if _library("lastpng_decoder").lastpng_decode_pillow_rows(
+            data, len(data), ffi.cast("uint8_t *const *", raster.image),
+            raster.xsize, raster.ysize, raster.xsize * pixel_bytes[self.im.mode], error,
+        ):
+            raise OSError(ffi.string(error).decode(errors="replace"))
+        return -1, 0
+
+
+class _PngImageFile(PngImagePlugin.PngImageFile):
+    def load_prepare(self):
+        super().load_prepare()
+        if (self.png.im_n_frames is None and not ImageFile.LOAD_TRUNCATED_IMAGES
+                and sys.implementation.name == "cpython" and PIL.__version__ in _LAYOUTS):
+            self.tile = [self.tile[0]._replace(codec_name="lastpng_png")]
+            self._PngImageFile__idat = 0
 
 
 def _metadata(im, icc):
@@ -121,12 +171,7 @@ def save(im, fp, filename):
     before, after = _metadata(im, icc)
     palette, trns = _palette_and_transparency(im)
     capsule = im.getim()
-    get_pointer = ctypes.pythonapi.PyCapsule_GetPointer
-    get_pointer.argtypes = (ctypes.py_object, ctypes.c_char_p)
-    get_pointer.restype = ctypes.c_void_p
-    raster = ffi.cast(layout, get_pointer(capsule, b"Pillow Imaging"))
-    if (raster.xsize, raster.ysize) != im.size or raster.image == ffi.NULL:
-        raise OSError("unexpected Pillow raster layout")
+    raster = _raster(capsule, layout, im.size)
     config = ffi.new("lastpng_config *", dict(width=im.width, height=im.height, depth=depth,
                      color=color, layout=packing, level=level, preserve_color_space=bool(icc),
                      palette=ffi.from_buffer(palette), palette_len=len(palette),
@@ -174,3 +219,11 @@ def save(im, fp, filename):
 
 
 Image.register_save("LASTPNG", save)
+
+
+def register_as_default(encoder=True):
+    """Enable Rust PNG decoding and, by default, LastPNG for ordinary PNG saves."""
+    Image.register_decoder("lastpng_png", _PngDecoder)
+    Image.register_open("PNG", _PngImageFile, PngImagePlugin._accept)
+    if encoder:
+        Image.register_save("PNG", save)
