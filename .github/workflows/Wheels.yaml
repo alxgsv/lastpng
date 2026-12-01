@@ -352,7 +352,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: 'lastpngimageplugin-*'
+          pattern: 'lastpng-*'
           path: dist
           merge-multiple: true
           skip-decompress: true

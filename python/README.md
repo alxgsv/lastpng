@@ -7,7 +7,7 @@ LastPNG makes reading and saving PNG images in Pillow faster and optimizes file 
 Requires Python ≥3.10 and Pillow ≥11, ≤13.0.0.
 
 ```sh
-pip install LastPNGImagePlugin
+pip install lastpng
 ```
 
 Wheels bundle the native libraries; no separate libdeflate or Windows VC Redistributable installation is needed.

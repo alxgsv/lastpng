@@ -3,7 +3,7 @@ requires = ["hatchling>=1.26", "cffi>=1.17"]
 build-backend = "hatchling.build"
 
 [project]
-name = "LastPNGImagePlugin"
+name = "lastpng"
 version = "0.2.1"
 description = "A vibe-coded, blazingly fast PNG compressor for Pillow"
 readme = "README.md"

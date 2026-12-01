@@ -117,7 +117,7 @@ Use `lastpng_encoder_write_png` for a complete file. To write your own metadata,
 
 ## Pillow plugin
 
-Install with `python -m pip install LastPNGImagePlugin`, then import the plugin to register the `LASTPNG` save format.
+Install with `python -m pip install lastpng`, then import the plugin to register the `LASTPNG` save format.
 
 ```python
 from PIL import Image
