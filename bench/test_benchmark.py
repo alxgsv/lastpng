@@ -1,6 +1,9 @@
 import io
 import argparse
+from pathlib import Path
+import shlex
 import sqlite3
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -49,6 +52,7 @@ class EncoderSelectionTests(unittest.TestCase):
                          {'avif-aom': tuple(map(str, range(9))), 'jxl': tuple(map(str, range(1, 11)))})
         self.assertEqual(benchmark.select_encoders(['avif-aom:9,10', 'jxl:11']),
                          {'avif-aom': ('9', '10'), 'jxl': ('11',)})
+        self.assertEqual(benchmark.select_encoders(['fnbli']), {'fnbli': ('default',)})
 
     def test_presets_belong_to_each_encoder_and_repeated_selections_merge(self):
         self.assertEqual(benchmark.select_encoders(['lastpng:3,1', 'webp:5,6', 'lastpng:2']),
@@ -224,6 +228,114 @@ class MigrationTests(unittest.TestCase):
         before = list(db.iterdump())
         benchmark.migrate_series(db)
         self.assertEqual(before, list(db.iterdump()))
+
+    def test_list_counts_completed_failed_and_missing_measurements_and_prints_resume_settings(self):
+        db = self.series_database()
+        benchmark.migrate_series(db)
+        original = next(iter(benchmark.read_series(db).values()))
+        ids = benchmark.prepare_series(db, [dict(original, preset='2', workers=8, repeats=1),
+                                            dict(original, preset='3')], False)
+        db.executescript("""
+            INSERT INTO images SELECT corpus,'third.png',category,bytes,width,height,color,depth,adam7
+                FROM images LIMIT 1;
+            INSERT INTO images SELECT corpus,'fourth.png',category,bytes,width,height,color,depth,adam7
+                FROM images LIMIT 1;
+            INSERT INTO measurements(path,series_id,status) VALUES ('third.png',1,'ok'),('fourth.png',1,'ok');
+            UPDATE measurements SET status='unsupported' WHERE path='other.png';
+        """)
+        db.executemany('INSERT INTO measurements(path,series_id,status) VALUES (?,?,?)',
+                       [('file.png', ids['lastpng', '2'], 'ok'),
+                        ('other.png', ids['lastpng', '2'], 'unsupported'),
+                        ('third.png', ids['lastpng', '2'], 'error')])
+        before = list(db.iterdump())
+        with patch('sys.argv', ['benchmark.py']), patch('sys.stdout', new_callable=io.StringIO) as output:
+            benchmark.list_series(db, Path('some database.sqlite'))
+        text = output.getvalue()
+        lines = text.splitlines()
+        self.assertEqual(next(line.split()[:6] for line in lines if line.startswith('lastpng:1')),
+                         ['lastpng:1', '4/4', '3', '1', '0', '0'])
+        self.assertEqual(next(line.split()[:9] for line in lines if line.startswith('lastpng:2')),
+                         ['lastpng:2', '2/4', '1', '1', '1', '1', '8', '1', '2'])
+        self.assertEqual(next(line.split()[:6] for line in lines if line.startswith('lastpng:3')),
+                         ['lastpng:3', '0/4', '0', '0', '0', '4'])
+        commands = [shlex.split(line) for line in lines if line.startswith('python ')]
+        self.assertEqual(commands, [
+            ['python', 'benchmark.py', 'some database.sqlite', '--encoder', 'lastpng:2',
+             '--workers', '8', '--repeats', '1', '--repeat-max-mb', '2'],
+            ['python', 'benchmark.py', 'some database.sqlite', '--encoder', 'lastpng:3',
+             '--workers', '4', '--repeats', '2', '--repeat-max-mb', '2'],
+        ])
+        self.assertIn('corpus | darwin/arch | cpu', text)
+        self.assertEqual(before, list(db.iterdump()))
+
+    def test_list_keeps_corpora_separate_and_unsupported_inputs_are_complete(self):
+        db = self.series_database()
+        benchmark.migrate_series(db)
+        original = next(iter(benchmark.read_series(db).values()))
+        ids = benchmark.prepare_series(db, [dict(original, corpus='another')], False)
+        db.execute("INSERT INTO images SELECT 'another',path,category,bytes,width,height,color,depth,adam7 FROM images WHERE path='file.png'")
+        db.execute("INSERT INTO measurements(path,series_id,status) VALUES ('file.png',?,'unsupported')",
+                   (ids['lastpng', '1'],))
+        with patch('sys.stdout', new_callable=io.StringIO) as output:
+            benchmark.list_series(db, Path('test.sqlite'))
+        text = output.getvalue()
+        self.assertIn('another | darwin/arch | cpu', text)
+        self.assertEqual([line.split()[:6] for line in text.splitlines() if line.startswith('lastpng:1')],
+                         [['lastpng:1', '1/1', '0', '1', '0', '0'],
+                          ['lastpng:1', '2/2', '2', '0', '0', '0']])
+        self.assertIn('All series are complete.', text)
+        self.assertNotIn('python ', text)
+
+    def test_list_reads_legacy_database_without_migrating(self):
+        db = self.series_database()
+        db.execute("UPDATE measurements SET status='error' WHERE path='other.png'")
+        before = list(db.iterdump())
+        with patch('sys.stdout', new_callable=io.StringIO) as output:
+            benchmark.list_series(db, Path('test.sqlite'))
+        self.assertEqual(next(line.split()[:6] for line in output.getvalue().splitlines()
+                              if line.startswith('lastpng:1')), ['lastpng:1', '1/2', '1', '0', '1', '0'])
+        self.assertIn('--encoder lastpng:1 --workers 4 --repeats 2 --repeat-max-mb 2', output.getvalue())
+        self.assertEqual(before, list(db.iterdump()))
+
+    def test_list_cli_is_read_only_and_does_not_load_codecs_or_corpus(self):
+        source = self.series_database()
+        benchmark.migrate_series(source)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'test.sqlite'
+            with sqlite3.connect(path) as db:
+                source.backup(db)
+            before = path.read_bytes()
+            with patch('sys.argv', ['benchmark.py', str(path), '--list']), \
+                    patch('sys.stdout', new_callable=io.StringIO) as output, \
+                    patch.object(benchmark, 'FFI') as ffi, \
+                    patch.object(benchmark, 'CORPUS', Path(directory) / 'missing-corpus'):
+                benchmark.main()
+            ffi.assert_not_called()
+            self.assertIn('lastpng:1', output.getvalue())
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(sorted(p.name for p in Path(directory).iterdir()), ['test.sqlite'])
+            missing = Path(directory) / 'missing.sqlite'
+            with patch('sys.argv', ['benchmark.py', str(missing), '--list']), \
+                    patch('sys.stderr', new_callable=io.StringIO), self.assertRaises(SystemExit) as caught:
+                benchmark.main()
+            self.assertEqual(caught.exception.code, 2)
+            self.assertFalse(missing.exists())
+
+    def test_list_empty_database_and_unavailable_presets(self):
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        with patch('sys.stdout', new_callable=io.StringIO) as output:
+            benchmark.list_series(db, Path('test.sqlite'))
+        self.assertEqual(output.getvalue(), 'No benchmark series.\n')
+        db = self.series_database()
+        benchmark.migrate_series(db)
+        db.execute("UPDATE benchmark_series SET preset='retired-1'")
+        db.execute("DELETE FROM measurements WHERE path='other.png'")
+        with patch('sys.stdout', new_callable=io.StringIO) as output:
+            benchmark.list_series(db, Path('test.sqlite'))
+        self.assertIn('lastpng:retired-1', output.getvalue())
+        self.assertIn('unavailable in the current benchmark', output.getvalue())
+        self.assertNotIn('python ', output.getvalue())
 
     def test_migration_reports_all_conflicts_without_changing_database(self):
         db = self.series_database()

@@ -25,6 +25,12 @@ uv run --project bench bench/benchmark.py bench/full-arm64.sqlite
 
 Rebuild after moving the checkout.
 
+fNBLI is built only in the Linux amd64 Docker image and requires AVX2. Inside the container, run:
+
+```sh
+python benchmark.py fnbli-amd64.sqlite --encoder fnbli
+```
+
 ## Encoders and selection
 
 `--encoder` accepts multiple names with optional presets, for example `lastpng:1,2,3 webp:5,6`. Omitted, it selects the six PNG encoders. A name without presets selects all listed levels except those marked explicit.
@@ -37,6 +43,7 @@ Rebuild after moving the checkout.
 | oxipng | 0–6 | Hidden-color optimization enabled |
 | zopflipng | default, 5 | Default: 15 iterations on small images, 5 on large; preset 5: always 5. Lossy transparent enabled; lossy 8-bit disabled |
 | imagezero | default | Opaque RGB/RGBA8 only; dimensions ≤16,384 |
+| fnbli | default | Docker Linux amd64 with AVX2; opaque RGB/Gray8; dimensions ≤32,000 |
 | webp | 0–9 | Lossless `cwebp -z N`; dimensions ≤16,383 |
 | avif-aom | 0–8; explicit 9–10 | Lossless AOM; 0 slowest. Reversible YCgCo-Re for RGB, monochrome for grayscale; dimensions ≤65,536 |
 | jxl | 1–10; explicit 11 | Lossless JPEG XL; higher effort is slower; supports 16-bit samples |
@@ -62,10 +69,19 @@ Rust `png` decodes all inputs. Lossless conversion is allowed when the target co
 - AVIF and JPEG XL retain grayscale and expand palettes, using monochrome and palette coding tools. AVIF expands low-depth grayscale to 8 bits. JPEG XL retains its depth.
 - WebP, QOI, AVIF and JPEG XL expand `tRNS` to alpha.
 - ImageZero targets RGB photographs. Grayscale, palette and nonopaque inputs are discarded.
+- fNBLI retains grayscale and expands palettes, including low-depth grayscale expanded to 8 bits. Nonopaque inputs are discarded. The Docker build pins NBLI v0.4 sources (GPLv3); encoding uses AVX2 on eligible images and disables optional CRC32.
 
 Fully opaque alpha may be removed for non-PNG codecs. Preparation preserves 16-bit depth, so 8-bit-only codecs discard all 16-bit sources. Inputs outside the listed codec limits are also recorded as `unsupported`, with zero attempts, and skipped on resume.
 
 ## Measurement and resume
+
+List saved series without loading codecs, reading the corpus or modifying the database:
+
+```sh
+uv run --project bench bench/benchmark.py bench/full-arm64.sqlite --list
+```
+
+The listing shows completed, successful, unsupported, failed and missing measurements per series, relative to the corpus images stored in the database. It ends with resume commands for incomplete series, preserving workers and repeat settings. Run those commands on the saved platform and CPU; unavailable presets are listed without a command.
 
 Timing includes encoder setup, internal transformations, compression and output allocation. Input reading, preparation and verification are excluded; **ZopfliPNG also times PNG decoding**. Every attempt is pixel-verified: dimensions and alpha must match; RGB must match at nonzero alpha for PNG and WebP, everywhere for other formats.
 

@@ -101,6 +101,11 @@ fn normalize(image: &mut Prepared, encoder: &str) -> bool {
     if encoder == "imagezero" && image.frame.color_type != ColorType::Rgb {
         return false;
     }
+    if encoder == "fnbli"
+        && !matches!(image.frame.color_type, ColorType::Rgb | ColorType::Grayscale)
+    {
+        return false;
+    }
     if encoder == "jxl"
         && image.source_color == ColorType::Grayscale
         && (image.source_depth as u8) < 8

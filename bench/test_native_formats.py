@@ -1,4 +1,5 @@
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import struct
 import tempfile
@@ -18,13 +19,15 @@ class NativeFormatTests(unittest.TestCase):
         self.ffi = FFI()
         self.rust = benchmark.load_rust(self.ffi)
 
-    def png(self, color, depth, pixels, width=1, palette=None, transparency=None):
-        chunks = [(b'IHDR', struct.pack('>IIBBBBB', width, 1, depth, color, 0, 0, 0))]
+    def png(self, color, depth, pixels, width=1, palette=None, transparency=None, height=1):
+        chunks = [(b'IHDR', struct.pack('>IIBBBBB', width, height, depth, color, 0, 0, 0))]
         if palette is not None:
             chunks.append((b'PLTE', palette))
         if transparency is not None:
             chunks.append((b'tRNS', transparency))
-        chunks.extend([(b'IDAT', zlib.compress(b'\0' + pixels)), (b'IEND', b'')])
+        stride = len(pixels) // height
+        rows = b''.join(b'\0' + pixels[y * stride:(y + 1) * stride] for y in range(height))
+        chunks.extend([(b'IDAT', zlib.compress(rows)), (b'IEND', b'')])
         self.serial += 1
         path = self.directory / f'{self.serial}.png'
         path.write_bytes(b'\x89PNG\r\n\x1a\n' + b''.join(
@@ -101,6 +104,55 @@ class NativeFormatTests(unittest.TestCase):
     def test_qoi_lossless_and_unsupported_samples(self):
         self.check_encoder('qoi', ('default',))
 
+    def test_fnbli_lossless_scalar_and_avx2_images_and_unsupported_inputs(self):
+        adapter = benchmark.BIN / f'fnbli.{benchmark.LIB_EXT}'
+        if not adapter.exists():
+            self.skipTest('build the fNBLI adapter first')
+        library = self.ffi.dlopen(str(adapter))
+        self.ffi.cdef('const char* encoder_version(const char*);')
+        self.assertRegex(self.ffi.string(library.encoder_version(b'fnbli')).decode(), r'^0\.4 git [0-9a-f]{8}$')
+        codec = benchmark.NativeAdapter(self.ffi, self.rust, library, 'fnbli')
+        cases = []
+        for color, channels in ((0, 1), (2, 3)):
+            for width, height in ((1, 1), (17, 19), (64, 64), (65, 67)):
+                pixels = bytes((i * 71 + i // 13) % 256 for i in range(width * height * channels))
+                path = self.png(color, 8, pixels, width=width, height=height)
+                cases.append((path, path, width * height >= 4096))
+        cases.extend([
+            (self.png(0, 1, b'\xa0', width=3), self.png(0, 8, b'\xff\0\xff', width=3), False),
+            (self.png(3, 1, b'\x80', palette=bytes([255, 0, 0, 0, 0, 255])),
+             self.png(2, 8, b'\0\0\xff'), False),
+            (self.png(6, 8, bytes([11, 22, 33, 255])), self.png(2, 8, bytes([11, 22, 33])), False),
+            (self.png(4, 8, bytes([18, 255])), self.png(0, 8, bytes([18])), False),
+        ])
+        def check(case):
+            path, reference, avx2 = case
+            ns, data = codec.encode('default', path)
+            self.assertGreaterEqual(ns, 0)
+            # The format records whether the codec used the AVX2 body path.
+            self.assertEqual(struct.unpack_from('<H', data, 12)[0], int(avx2))
+            self.assertEqual(codec.verify(reference, data), 0)
+            self.assertLess(codec.verify(reference, data[:1]), 0)
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(check, cases))
+        source = self.png(2, 8, bytes([11, 22, 33]))
+        _, data = codec.encode('default', source)
+        for reference in (self.png(2, 8, bytes([11, 22, 34])),
+                          self.png(2, 8, bytes([11, 22, 33]) * 2, width=2),
+                          self.png(6, 8, bytes([11, 22, 33, 0]))):
+            self.assertLess(codec.verify(reference, data), 0)
+        for path in (
+            self.png(0, 16, b'\x12\x12'),
+            self.png(2, 16, b'\x12\x12' * 3),
+            self.png(6, 8, bytes([11, 22, 33, 254])),
+            self.png(4, 8, bytes([18, 123])),
+            self.png(3, 1, b'\0', palette=bytes([11, 22, 33]), transparency=b'\0'),
+            self.png(0, 8, b'\x12', transparency=b'\0\x12'),
+            self.png(0, 8, b'\0' * 32001, width=32001),
+        ):
+            with self.subTest(path=path), self.assertRaises(benchmark.UnsupportedInput):
+                codec.encode('default', path)
+
     def test_webp_native_channels_and_unsupported_samples(self):
         self.check_encoder('webp', ('0', '9'))
 
@@ -144,7 +196,7 @@ class NativeFormatTests(unittest.TestCase):
 
     def test_preparation_preserves_sample_depth_and_removes_opaque_alpha(self):
         source = self.png(6, 16, bytes([17, 17, 34, 34, 51, 51, 255, 255]))
-        for name in ('jxl', 'webp', 'avif-aom', 'qoi', 'imagezero'):
+        for name in ('jxl', 'webp', 'avif-aom', 'qoi', 'imagezero', 'fnbli'):
             owner, view, error = self.ffi.new('void**'), self.ffi.new('ImageView*'), self.ffi.new('char[1501]')
             result = self.rust.prepare_native_source(name.encode(), source, owner, view, error, len(error))
             if name == 'jxl':

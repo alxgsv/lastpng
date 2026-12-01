@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import random
+import shlex
 import signal
 import sqlite3
 import struct
@@ -190,6 +191,62 @@ def check_series(saved, selected):
     if conflicts:
         raise ValueError("incompatible benchmark series:\n" + "\n\n".join(conflicts))
     return warnings
+
+
+def list_series(db, database):
+    saved = read_series(db)
+    if not saved:
+        print("No benchmark series.")
+        return
+    groups = {}
+    incomplete = []
+    for key in sorted(saved):
+        series = saved[key]
+        if "id" in series:
+            condition, parameters = "m.series_id=?", (series["id"], series["corpus"])
+            corpus = "i.corpus=?"
+        else:
+            condition = "m.encoder=? AND m.preset=?"
+            parameters = (series["encoder"], series["preset"])
+            corpus = "1"
+        total, ok, unsupported, errors, missing = db.execute(f"""SELECT count(*),
+            coalesce(sum(m.status='ok'),0), coalesce(sum(m.status='unsupported'),0),
+            coalesce(sum(m.path IS NOT NULL AND (m.status IS NULL OR m.status NOT IN ('ok','unsupported'))),0),
+            coalesce(sum(m.path IS NULL),0)
+            FROM images i LEFT JOIN measurements m ON m.path=i.path AND {condition}
+            WHERE {corpus}""", parameters).fetchone()
+        environment = (series['corpus'], series['os'], series['arch'], series['cpu'])
+        groups.setdefault(environment, []).append([
+            f"{series['encoder']}:{series['preset']}", f"{ok + unsupported}/{total}",
+            ok, unsupported, errors, missing, series['workers'], series['repeats'],
+            series['repeat_max_mb'], series['version'],
+        ])
+        if errors or missing:
+            incomplete.append((environment, series))
+    for (corpus, operating_system, arch, cpu), rows in groups.items():
+        print(f"\n{corpus} | {operating_system}/{arch} | {cpu}")
+        table = [["Encoder:preset", "Done/total", "OK", "Unsupported", "Errors", "Missing",
+                  "Workers", "Repeats", "Repeat max MB", "Version"],
+                 *[[str(value) if value is not None else "?" for value in row] for row in rows]]
+        widths = [max(map(len, column)) for column in zip(*table)]
+        for row in table:
+            print("  ".join(value.ljust(width) for value, width in zip(row, widths)).rstrip())
+    if not incomplete:
+        print("\nAll series are complete.")
+        return
+    print("\nResume incomplete series on their saved OS/architecture and CPU:")
+    for (corpus, operating_system, arch, cpu), series in incomplete:
+        selector = f"{series['encoder']}:{series['preset']}"
+        print(f"# {corpus} | {operating_system}/{arch} | {cpu}")
+        if series['preset'] not in PRESETS.get(series['encoder'], ()):
+            print(f"# {selector}: unavailable in the current benchmark; cannot generate a resume command.")
+            continue
+        if any(series[field] is None for field in ('workers', 'repeats', 'repeat_max_mb')):
+            print(f"# {selector}: saved timing settings are unknown; cannot generate a resume command.")
+            continue
+        print(shlex.join(['python', sys.argv[0], str(database), '--encoder', selector,
+                          '--workers', str(series['workers']), '--repeats', str(series['repeats']),
+                          '--repeat-max-mb', str(series['repeat_max_mb'])]))
 
 
 def migrate_series(db):
@@ -403,6 +460,7 @@ def record_linkage(db, ffi, encoders):
 def main():
     parser = argparse.ArgumentParser(formatter_class=EncoderHelpFormatter)
     parser.add_argument("database", type=Path)
+    parser.add_argument("--list", action="store_true", help="list saved series and commands to resume incomplete measurements without modifying the database")
     parser.add_argument("--linkage-only", action="store_true", help="record libpng adapter dependencies without measuring images")
     parser.add_argument("--workers", type=int, choices=range(1, 11), default=4)
     parser.add_argument("--repeats", type=int, default=2, help="attempts per input within the pixel-data limit (default: 2)")
@@ -415,6 +473,14 @@ def main():
     parser.add_argument("--overwrite", action="store_true", help="clear entire selected encoder/preset series before measuring")
     parser.add_argument("--resume", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.list:
+        try:
+            with sqlite3.connect(args.database.resolve().as_uri() + '?mode=ro', uri=True) as db:
+                db.execute('BEGIN')
+                list_series(db, args.database)
+        except (sqlite3.Error, ValueError) as exc:
+            parser.error(str(exc))
+        return
     try:
         encoders = select_encoders(args.encoder)
     except ValueError as exc:
@@ -496,7 +562,7 @@ def main():
                        workers=args.workers, repeats=default_repeats, repeat_max_mb=repeat_max_mb,
                        rustc=subprocess.check_output(["rustc","-V"], text=True).strip())
     profiles = [(e, ffi.string((native[e] if e in native else rust).encoder_version(e.encode())).decode(),
-                 {"zopflipng": "png-memory-to-png", "imagezero": "pixels-to-iz",
+                 {"zopflipng": "png-memory-to-png", "imagezero": "pixels-to-iz", "fnbli": "pixels-to-fnbli",
                   "webp": "pixels-to-webp", "avif-aom": "pixels-to-avif",
                   "jxl": "pixels-to-jxl", "qoi": "pixels-to-qoi"}.get(e, "pixels-to-png"))
                 for e in encoders]

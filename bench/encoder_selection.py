@@ -10,12 +10,13 @@ PRESETS = {
     "zopflipng": ("default", "5"),
     "lastpng": ("1", "2", "3", "4", "5", "6"),
     "imagezero": ("default",),
+    "fnbli": ("default",),
     "webp": tuple(map(str, range(10))),
     "avif-aom": tuple(map(str, range(11))),
     "jxl": tuple(map(str, range(1, 12))),
     "qoi": ("default",),
 }
-NON_PNG = ("imagezero", "webp", "avif-aom", "jxl", "qoi")
+NON_PNG = ("imagezero", "fnbli", "webp", "avif-aom", "jxl", "qoi")
 ENCODER_METAVAR = ("{" + ",".join(PRESETS) + "}[:PRESET,...]", "NAME[:PRESET,...]")
 PRESET_HELP = "\n".join(f"{encoder}:{','.join(presets)}" for encoder, presets in PRESETS.items())
 

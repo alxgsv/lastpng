@@ -54,6 +54,15 @@ RUN imagezero_version=$(sed -n 's/^AC_INIT(\[libiz\],\[\([^]]*\)\]).*/\1/p' imag
     "-DBENCH_IMAGEZERO_VERSION=\"$imagezero_version\"" "-DBENCH_IMAGEZERO_COMMIT=\"${IMAGEZERO_COMMIT:0:8}\"" \
     -o "$BUILD/bin/imagezero.so"
 
+FROM base AS fnbli
+ENV NBLI_COMMIT=6561fc841fe44e0de23544ba0c57dd9ef611cfce
+RUN mkdir nbli-src && \
+    curl -fsSL "https://codeload.github.com/WangXuan95/NBLI/tar.gz/$NBLI_COMMIT" | tar xz --strip-components=1 -C nbli-src
+COPY native/fnbli.cpp native/image.hpp native/
+RUN g++ -O3 -std=c++17 -fPIC -mavx2 -c nbli-src/src/fNBLI/fNBLI.cpp -o fnbli.o && \
+    g++ -O3 -std=c++17 -fPIC -shared native/fnbli.cpp fnbli.o -Inbli-src/src/fNBLI \
+    "-DBENCH_NBLI_COMMIT=\"${NBLI_COMMIT:0:8}\"" -o "$BUILD/bin/fnbli.so"
+
 FROM base AS jxl
 RUN apt-get update && apt-get install -y --no-install-recommends liblcms2-dev && rm -rf /var/lib/apt/lists/*
 RUN curl -fsSL https://codeload.github.com/libjxl/libjxl/tar.gz/refs/tags/v0.13.0 | tar xz && \
@@ -97,6 +106,7 @@ RUN uv sync --locked --python /usr/bin/python3
 COPY --from=png /opt/bench/.build/bin/ .build/bin/
 COPY --from=zopfli /opt/bench/.build/bin/ .build/bin/
 COPY --from=imagezero /opt/bench/.build/bin/ .build/bin/
+COPY --from=fnbli /opt/bench/.build/bin/ .build/bin/
 
 ENV LASTPNG_BENCH_BIN=/opt/bench/.build/bin \
     UV_PROJECT_ENVIRONMENT=/opt/bench/.venv \
