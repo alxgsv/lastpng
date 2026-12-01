@@ -17,6 +17,11 @@ PRESETS = {
     "qoi": ("default",),
 }
 NON_PNG = ("imagezero", "fnbli", "webp", "avif-aom", "jxl", "qoi")
+DEFAULT_PRESETS = {
+    **PRESETS,
+    "avif-aom": PRESETS["avif-aom"][:9],
+    "jxl": PRESETS["jxl"][:-1],
+}
 ENCODER_METAVAR = ("{" + ",".join(PRESETS) + "}[:PRESET,...]", "NAME[:PRESET,...]")
 PRESET_HELP = "\n".join(f"{encoder}:{','.join(presets)}" for encoder, presets in PRESETS.items())
 

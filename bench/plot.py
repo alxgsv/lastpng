@@ -1,11 +1,12 @@
 """Plot encoder size/time comparisons on one shared set of successful samples."""
 import argparse
+import colorsys
 from dataclasses import dataclass
 import math
 from pathlib import Path
 import sqlite3
 from statistics import median
-from encoder_selection import ENCODER_METAVAR, NON_PNG, PRESET_HELP, PRESETS, EncoderHelpFormatter, parse_selectors
+from encoder_selection import DEFAULT_PRESETS, ENCODER_METAVAR, NON_PNG, PRESET_HELP, PRESETS, EncoderHelpFormatter, parse_selectors
 
 
 @dataclass(frozen=True)
@@ -46,7 +47,9 @@ def load_comparison(database, selectors, speed=False):
                 if missing:
                     raise ValueError(f'unknown presets for {encoder}: {", ".join(sorted(missing))}')
             if presets is None:
-                series.extend(row for row in available if not row[6].startswith('retired-'))
+                defaults = DEFAULT_PRESETS.get(encoder)
+                series.extend(row for row in available if not row[6].startswith('retired-')
+                              and (defaults is None or row[6] in defaults))
             else:
                 series.extend(row for row in available if row[6] in presets)
         if not series:
@@ -192,8 +195,7 @@ def place_labels(fig, ax, groups, colors, speed=False):
                                 textcoords='offset points', ha='center', va='center',
                                 fontsize=11, color=colors[encoder],
                                 bbox=dict(boxstyle='round,pad=.04', fc='white', ec='none', alpha=.94))
-            best = None
-            for radius in (12, 17, 23, 31, 42, 55, 72):
+            for radius in (12, 17, 23):
                 for angle in (90, -90, 45, -45, 135, -135, 0, 180, *range(-180, 180, 15)):
                     radians = math.radians(angle)
                     offset = (radius * math.cos(radians), radius * math.sin(radians))
@@ -202,12 +204,6 @@ def place_labels(fig, ax, groups, colors, speed=False):
                     center = ((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2)
                     distances = [sum((a - b) ** 2 for a, b in zip(center, position))
                                  for position in vertices[encoder]]
-                    overlap = sum(intersection.width * intersection.height for other in occupied
-                                  if (intersection := Bbox.intersection(box, other)) is not None)
-                    outside = not (bounds.contains(*box.min) and bounds.contains(*box.max))
-                    score = (outside, distances[index] > min(distances) + 1e-6, overlap, radius)
-                    if best is None or score < best[0]:
-                        best = (score, offset, box)
                     if distances[index] <= min(distances) + 1e-6 and available(box):
                         occupied.append(box)
                         break
@@ -215,15 +211,44 @@ def place_labels(fig, ax, groups, colors, speed=False):
                     continue
                 break
             else:
-                label.set_position(best[1])
-                occupied.append(best[2])
+                label.remove()
+
+
+def color_metrics(color):
+    hue, lightness, _ = colorsys.rgb_to_hls(*color)
+    angle = hue * 2 * math.pi
+    r, g, b = (channel / 12.92 if channel <= .04045 else ((channel + .055) / 1.055) ** 2.4
+               for channel in color)
+    # Prioritize different hues over shades of the same color.
+    return ((math.cos(angle), math.sin(angle), lightness * .2),
+            .2126 * r + .7152 * g + .0722 * b)
+
+
+def encoder_colors(encoders):
+    from matplotlib.colors import to_hex, to_rgb
+
+    colors = {'lastpng': '#005EA7', 'webp': '#C52B36'}
+    # Allocate the full registry first so selections and series order do not change colors.
+    for index, name in enumerate(dict.fromkeys((*PRESETS, *sorted(encoders)))):
+        if name in colors:
+            continue
+        used = [color_metrics(to_rgb(color))[0] for color in colors.values()]
+        candidates = []
+        for i in range(72):
+            color = colorsys.hls_to_rgb(((index * 72 + i) * .618033988749895) % 1,
+                                       .30 + .10 * (i % 3), .65 + .25 * (i % 2))
+            coordinates, luminance = color_metrics(color)
+            if luminance <= .18:
+                candidates.append((color, coordinates))
+        color, _ = max(candidates, key=lambda candidate: min(math.dist(candidate[1], other) for other in used))
+        colors[name] = to_hex(color)
+    return {name: colors[name] for name in encoders}
 
 
 def render(comparison, output, database_name, speed=False, linear=False, title_prefix=None):
     import matplotlib
     matplotlib.use('Agg')
     from matplotlib import pyplot as plt
-    from matplotlib.colors import to_hex
     from matplotlib.ticker import FuncFormatter, LogLocator
 
     plt.rcParams.update({
@@ -285,21 +310,11 @@ def render(comparison, output, database_name, speed=False, linear=False, title_p
     ax.spines[['top', 'right']].set_visible(False)
     groups = {name: sorted((p for p in comparison.points if p.encoder == name), key=xvalue)
               for name in dict.fromkeys(p.encoder for p in comparison.points)}
-    known = {'lastpng': '#005EA7', 'imagezero': '#7052AA', 'rust-png': '#00795D',
-             'png-zlib': '#B03279', 'png-ng': '#727B26', 'oxipng': '#B24A0C', 'zopflipng': '#433A31',
-             'webp': '#C52B36', 'avif-aom': '#008C99', 'jxl': '#6B4C1D', 'qoi': '#525960'}
-    palette = iter(to_hex(color) for color in plt.get_cmap('tab20').colors)
-    colors = {}
+    colors = encoder_colors(groups)
     for name in groups:
-        color = known.get(name)
-        if color is None:
-            color = next(palette)
-            while color in colors.values():
-                color = next(palette)
-        colors[name] = color
         points = groups[name]
         ax.plot([xvalue(p) for p in points], [yvalue(p) for p in points],
-                color=color, linewidth=.25, linestyle='-',
+                color=colors[name], linewidth=.25, linestyle='-',
                 marker='o', markersize=5.7, markeredgewidth=0, zorder=3)
     metric = 'Per-image medians; size: encoded / source raster' if speed else 'Encoded file sizes'
     fig.text(.06, .025, f'Same successful samples for every point   ·   {metric}   ·   {database_name}',
@@ -353,7 +368,7 @@ def main():
     parser.add_argument('--linear', action='store_true', help='use a linear time axis (does not affect --speed)')
     parser.add_argument('--title-prefix', help='replace the title text before "size and encoding time/speed"')
     parser.add_argument('--encoder', nargs='+', action='extend', default=[], metavar=ENCODER_METAVAR,
-                        help='encoders and optional presets; default: all current presets in the database\n' + PRESET_HELP)
+                        help='encoders and optional presets; default: all libraries with their default presets\n' + PRESET_HELP)
     parser.add_argument('-o', '--output', type=Path, required=True, metavar='FILE.svg|FILE.png',
                         help='SVG or PNG output path')
     args = parser.parse_args()

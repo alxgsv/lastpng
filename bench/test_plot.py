@@ -9,6 +9,33 @@ import plot
 
 
 class PlotTests(unittest.TestCase):
+    @unittest.skipUnless(find_spec('matplotlib'), 'requires the plot extra')
+    def test_encoder_colors_preserve_lastpng_webp_and_registered_colors_across_selections(self):
+        colors = plot.encoder_colors(plot.PRESETS)
+        self.assertEqual(colors['lastpng'], '#005EA7')
+        self.assertEqual(colors['webp'], '#C52B36')
+        self.assertEqual(len(set(colors.values())), len(colors))
+        for encoder in plot.PRESETS:
+            self.assertEqual(plot.encoder_colors([encoder]), {encoder: colors[encoder]})
+        selected = ['png-ng', 'lastpng', 'png-zlib', 'fnbli']
+        self.assertEqual(plot.encoder_colors(selected), {name: colors[name] for name in selected})
+
+    @unittest.skipUnless(find_spec('matplotlib'), 'requires the plot extra')
+    def test_new_encoder_colors_do_not_repeat_or_exhaust_the_old_twenty_color_palette(self):
+        from matplotlib.colors import to_rgb
+
+        names = [*plot.PRESETS, *(f'new-encoder-{i}' for i in range(40))]
+        colors = plot.encoder_colors(names)
+        self.assertEqual(colors, plot.encoder_colors(list(reversed(names))))
+        self.assertEqual(len(set(colors.values())), len(names))
+        self.assertEqual({name: colors[name] for name in plot.PRESETS}, plot.encoder_colors(plot.PRESETS))
+        for name in ('fnbli', *(f'new-encoder-{i}' for i in range(40))):
+            channels = to_rgb(colors[name])
+            linear = [channel / 12.92 if channel <= .04045 else ((channel + .055) / 1.055) ** 2.4
+                      for channel in channels]
+            luminance = sum(channel * weight for channel, weight in zip(linear, (.2126, .7152, .0722)))
+            self.assertGreaterEqual(1.05 / (luminance + .05), 4.5)
+
     def test_help_lists_all_shared_encoders_and_presets(self):
         import io
         with patch('sys.argv', ['plot.py', '--help']), patch('sys.stdout', new_callable=io.StringIO) as stdout:
@@ -88,7 +115,7 @@ class PlotTests(unittest.TestCase):
                 plot.render(comparison, Path(tempfile.gettempdir()) / 'boundary-check.svg', 'test.sqlite')
 
     @unittest.skipUnless(find_spec('matplotlib'), 'requires the plot extra')
-    def test_coincident_presets_do_not_prevent_plotting(self):
+    def test_coincident_presets_skip_labels_that_do_not_fit_near_the_point(self):
         import matplotlib
         matplotlib.use('Agg')
         from matplotlib import pyplot as plt
@@ -98,7 +125,17 @@ class PlotTests(unittest.TestCase):
         points = [plot.Point('webp', str(i), 1, 1) for i in range(20)]
         ax.set(xlim=(0, 2), ylim=(0, 2))
         plot.place_labels(fig, ax, {'webp': points}, {'webp': '#C52B36'})
-        self.assertEqual({text.get_text() for text in ax.texts}, {'webp', *map(str, range(20))})
+        labels = [text for text in ax.texts if text.get_text() != 'webp']
+        self.assertIn('webp', {text.get_text() for text in ax.texts})
+        self.assertGreater(len(labels), 0)
+        self.assertLess(len(labels), len(points))
+        self.assertTrue({text.get_text() for text in labels}.issubset(map(str, range(20))))
+        renderer = fig.canvas.get_renderer()
+        for i, label in enumerate(labels):
+            self.assertLessEqual(sum(value ** 2 for value in label.get_position()), 23 ** 2 + 1e-6)
+            box = label.get_window_extent(renderer).padded(2)
+            for other in labels[i + 1:]:
+                self.assertFalse(box.overlaps(other.get_window_extent(renderer).padded(2)))
 
     def test_speed_uses_per_image_medians_and_original_packed_raster_size(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -158,6 +195,7 @@ class PlotTests(unittest.TestCase):
             ax, = fig.axes
             self.assertEqual(len(ax.patches), 0)
             point, = ax.lines
+            self.assertEqual(point.get_color(), '#005EA7')
             self.assertEqual(list(point.get_xdata()), [25, 50])
             self.assertEqual(list(point.get_ydata()), [6.25, 12.5])
             self.assertEqual(point.get_linestyle(), '-')
@@ -166,7 +204,7 @@ class PlotTests(unittest.TestCase):
             plot.render(comparison, Path(tempfile.gettempdir()) / 'interval-check.svg', 'test.sqlite', speed=True)
 
     @unittest.skipUnless(find_spec('matplotlib'), 'requires the plot extra')
-    def test_clustered_preset_labels_stay_nearest_their_own_points(self):
+    def test_visible_clustered_preset_labels_stay_near_and_nearest_their_own_points(self):
         import matplotlib
         matplotlib.use('Agg')
         from matplotlib import pyplot as plt
@@ -181,8 +219,13 @@ class PlotTests(unittest.TestCase):
         fig.canvas.draw()
         renderer = fig.canvas.get_renderer()
         positions = ax.transData.transform([(p.seconds, p.megabytes) for p in points])
+        labels = {text.get_text(): text for text in ax.texts if text.get_text() != 'webp'}
+        self.assertGreater(len(labels), 0)
         for point, position in zip(points, positions):
-            label = next(text for text in ax.texts if text.get_text() == point.preset)
+            label = labels.get(point.preset)
+            if label is None:
+                continue
+            self.assertLessEqual(sum(value ** 2 for value in label.get_position()), 23 ** 2 + 1e-6)
             box = label.get_window_extent(renderer)
             center = ((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2)
             own_distance = sum((a - b) ** 2 for a, b in zip(center, position))
@@ -197,6 +240,36 @@ class PlotTests(unittest.TestCase):
         for selector in ('lastpng:', ':1', 'lastpng:1,,2'):
             with self.subTest(selector=selector), self.assertRaises(ValueError):
                 plot.parse_selectors([selector])
+
+    def test_default_presets_exclude_explicit_levels_from_the_shared_sample_set(self):
+        defaults = {'avif-aom': tuple(map(str, range(9))),
+                    'jxl': tuple(map(str, range(1, 11)))}
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / 'defaults.sqlite'
+            with sqlite3.connect(database) as db:
+                db.executescript('''
+                    CREATE TABLE benchmark_series(id INTEGER PRIMARY KEY, corpus,os,arch,cpu,encoder,preset);
+                    CREATE TABLE measurements(path,series_id,status,encode_ns,png_bytes);
+                ''')
+                for encoder in defaults:
+                    for preset in plot.PRESETS[encoder]:
+                        series_id = db.execute('INSERT INTO benchmark_series VALUES (NULL,?,?,?,?,?,?)',
+                                               ('corpus', 'linux', 'amd64', 'CPU', encoder, preset)).lastrowid
+                        db.execute("INSERT INTO measurements VALUES ('shared',?,'ok',100,100)", (series_id,))
+                        if preset in defaults[encoder]:
+                            db.execute("INSERT INTO measurements VALUES ('defaults-only',?,'ok',100,100)", (series_id,))
+            expected = {(encoder, preset) for encoder, presets in defaults.items() for preset in presets}
+            for selectors in ([], list(defaults)):
+                comparison = plot.load_comparison(database, selectors)
+                self.assertEqual({(p.encoder, p.preset) for p in comparison.points}, expected)
+                self.assertEqual(comparison.images, 2)
+            for encoder, presets in defaults.items():
+                comparison = plot.load_comparison(database, [encoder])
+                self.assertEqual({p.preset for p in comparison.points}, set(presets))
+            comparison = plot.load_comparison(database, ['avif-aom:9,10', 'jxl:11'])
+            self.assertEqual({(p.encoder, p.preset) for p in comparison.points},
+                             {('avif-aom', '9'), ('avif-aom', '10'), ('jxl', '11')})
+            self.assertEqual(comparison.images, 1)
 
     def test_size_axis_starts_at_zero_only_within_33_percent_of_its_height(self):
         self.assertEqual(plot.size_limits([30, 100]), (0, 105.6))

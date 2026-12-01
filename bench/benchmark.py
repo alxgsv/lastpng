@@ -19,7 +19,7 @@ import zlib
 from cffi import FFI
 from tqdm import tqdm
 from zlib_ng import zlib_ng
-from encoder_selection import ENCODER_METAVAR, NON_PNG, PRESET_HELP, PRESETS, EncoderHelpFormatter, parse_selectors
+from encoder_selection import DEFAULT_PRESETS, ENCODER_METAVAR, NON_PNG, PRESET_HELP, PRESETS, EncoderHelpFormatter, parse_selectors
 
 HERE = Path(__file__).resolve().parent
 CORPUS = HERE.parent / "corpus"
@@ -54,7 +54,7 @@ def select_encoders(values):
             raise ValueError(f"unknown encoder: {encoder}; choose from {', '.join(PRESETS)}")
         available = PRESETS[encoder]
         if presets is None:
-            encoders[encoder] = {"avif-aom": available[:9], "jxl": available[:-1]}.get(encoder, available)
+            encoders[encoder] = DEFAULT_PRESETS[encoder]
         else:
             missing = presets.difference(available)
             if missing:
@@ -193,7 +193,7 @@ def check_series(saved, selected):
     return warnings
 
 
-def list_series(db, database, external_corpus=None):
+def list_series(db, database, external_corpus=None, manifest=None):
     saved = read_series(db)
     if not saved:
         print("No benchmark series.")
@@ -245,6 +245,7 @@ def list_series(db, database, external_corpus=None):
             print(f"# {selector}: saved timing settings are unknown; cannot generate a resume command.")
             continue
         corpus_args = ['--corpus', str(external_corpus), '--corpus-id', series['corpus']] if external_corpus is not None else []
+        corpus_args += ['--manifest', str(manifest)] if manifest is not None else []
         print(shlex.join(['python', sys.argv[0], str(database), *corpus_args, '--encoder', selector,
                           '--workers', str(series['workers']), '--repeats', str(series['repeats']),
                           '--repeat-max-mb', str(series['repeat_max_mb'])]))
@@ -462,7 +463,8 @@ def main():
     global CORPUS
     parser = argparse.ArgumentParser(formatter_class=EncoderHelpFormatter)
     parser.add_argument("database", type=Path)
-    parser.add_argument("--corpus", type=Path, help="external corpus directory containing manifest.jsonl (requires --corpus-id)")
+    parser.add_argument("--corpus", type=Path, help="external corpus directory (requires --corpus-id)")
+    parser.add_argument("--manifest", type=Path, help="image manifest path (default: main.jsonl in the corpus directory)")
     parser.add_argument("--corpus-id", help="immutable external corpus identifier (requires --corpus)")
     parser.add_argument("--list", action="store_true", help="list saved series and commands to resume incomplete measurements without modifying the database")
     parser.add_argument("--linkage-only", action="store_true", help="record libpng adapter dependencies without measuring images")
@@ -485,7 +487,7 @@ def main():
         try:
             with sqlite3.connect(args.database.resolve().as_uri() + '?mode=ro', uri=True) as db:
                 db.execute('BEGIN')
-                list_series(db, args.database, args.corpus)
+                list_series(db, args.database, args.corpus, args.manifest)
         except (sqlite3.Error, ValueError) as exc:
             parser.error(str(exc))
         return
@@ -520,7 +522,8 @@ def main():
     if args.repeat_max_mb < 0:
         parser.error("--repeat-max-mb must be nonnegative")
     repeat_max_mb = args.repeat_max_mb
-    rows = [json.loads(line) for line in (CORPUS / "manifest.jsonl").read_text().splitlines()]
+    manifest = args.manifest if args.manifest is not None else CORPUS / "main.jsonl"
+    rows = [json.loads(line) for line in manifest.read_text().splitlines()]
     native = {e: ffi.dlopen(str(BIN / f"{e}.{LIB_EXT}"))
               for e in encoders if e in ("png-zlib", "png-ng", "zopflipng", *NON_PNG)}
     adapters = {e: NativeAdapter(ffi, rust, library, e) for e, library in native.items()}

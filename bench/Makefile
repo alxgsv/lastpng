@@ -8,7 +8,7 @@ iteration:
 
 .PHONY: docker_build docker_shell
 docker_build:
-	docker build --platform linux/amd64 -t lastpng-bench:amd64 .
+	docker build --platform linux/amd64 -f build/Dockerfile -t lastpng-bench:amd64 .
 
 docker_shell:
 	docker run --rm -it --platform linux/amd64 -v "$(abspath ..):/work" \

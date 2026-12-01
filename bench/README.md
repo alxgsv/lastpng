@@ -19,11 +19,13 @@ python benchmark.py full-amd64.sqlite
 brew install cmake zlib webp libavif jpeg-xl uv
 git submodule update --init corpus
 uv sync --project bench --locked
-bash bench/build.sh
+bash bench/build/build.sh
 uv run --project bench bench/benchmark.py bench/full-arm64.sqlite
 ```
 
 Rebuild after moving the checkout.
+
+Benchmarks use `corpus/main.jsonl` by default. Select a manifest explicitly with `--manifest corpus/main.jsonl` or `--manifest corpus/subset.jsonl` (paths are relative to the current directory). Image paths inside either manifest remain relative to the corpus directory. `--corpus` and `--corpus-id` still select an external corpus and its immutable identifier.
 
 fNBLI is built only in the Linux amd64 Docker image and requires AVX2. Inside the container, run:
 
@@ -103,6 +105,6 @@ uv run --project bench --extra plot bench/plot.py bench/full-arm64.sqlite \
     --encoder imagezero lastpng:1,2,3 rust-png -o research/comparison.svg
 ```
 
-Plots use one shared successful sample set and require matching corpus, platform and CPU. Omit `--encoder` for all libraries; `name` selects current presets, `name:1,2,3` selects specific ones. Retired presets require explicit selection. Output: SVG or PNG.
+Plots use one shared successful sample set and require matching corpus, platform and CPU. Omit `--encoder` for all libraries; `name` selects the same default presets as the benchmark, `name:1,2,3` selects specific ones. Presets marked explicit in the table and retired presets require explicit selection. Output: SVG or PNG.
 
 By default, size is total MB and time is logarithmic (`--linear`: linear from zero). In `--speed`, both coordinates are per-image medians: X is MPx/s and Y is encoded bytes as a percentage of the original packed raster bytes; lower percentages are better. Each file has equal weight. Source raster size excludes palettes and metadata. Points for each library are connected by thin lines. `--linear` does not affect speed. The size axis starts at zero only if the space below the smallest value occupies at most 33% of the axis.

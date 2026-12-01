@@ -47,12 +47,13 @@ class EncoderSelectionTests(unittest.TestCase):
 
     def test_defaults_preserve_png_selection_and_expert_level_exclusions(self):
         self.assertEqual(benchmark.select_encoders(None),
-                         {e: p for e, p in benchmark.PRESETS.items() if e not in benchmark.NON_PNG})
+                         {e: p for e, p in benchmark.DEFAULT_PRESETS.items() if e not in benchmark.NON_PNG})
         self.assertEqual(benchmark.select_encoders(['avif-aom', 'jxl']),
                          {'avif-aom': tuple(map(str, range(9))), 'jxl': tuple(map(str, range(1, 11)))})
         self.assertEqual(benchmark.select_encoders(['avif-aom:9,10', 'jxl:11']),
                          {'avif-aom': ('9', '10'), 'jxl': ('11',)})
         self.assertEqual(benchmark.select_encoders(['fnbli']), {'fnbli': ('default',)})
+
 
     def test_presets_belong_to_each_encoder_and_repeated_selections_merge(self):
         self.assertEqual(benchmark.select_encoders(['lastpng:3,1', 'webp:5,6', 'lastpng:2']),
@@ -299,6 +300,7 @@ class MigrationTests(unittest.TestCase):
 
     def test_list_cli_is_read_only_and_does_not_load_codecs_or_corpus(self):
         source = self.series_database()
+        source.execute("UPDATE measurements SET status='error' WHERE path='other.png'")
         benchmark.migrate_series(source)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'test.sqlite'
@@ -314,6 +316,15 @@ class MigrationTests(unittest.TestCase):
             self.assertIn('lastpng:1', output.getvalue())
             self.assertEqual(path.read_bytes(), before)
             self.assertEqual(sorted(p.name for p in Path(directory).iterdir()), ['test.sqlite'])
+            manifest = Path(directory) / 'subset.jsonl'
+            with patch('sys.argv', ['benchmark.py', str(path), '--list', '--manifest', str(manifest)]), \
+                    patch('sys.stdout', new_callable=io.StringIO) as output, \
+                    patch.object(benchmark, 'FFI') as ffi:
+                benchmark.main()
+            ffi.assert_not_called()
+            self.assertIn(f'--manifest {manifest}', output.getvalue())
+            self.assertEqual(path.read_bytes(), before)
+            self.assertFalse(manifest.exists())
             missing = Path(directory) / 'missing.sqlite'
             with patch('sys.argv', ['benchmark.py', str(missing), '--list']), \
                     patch('sys.stderr', new_callable=io.StringIO), self.assertRaises(SystemExit) as caught:

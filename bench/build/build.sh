@@ -1,6 +1,6 @@
 #!/bin/bash
 set -eu
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
 test "$(uname -sm)" = "Darwin arm64"
 work="$PWD/.build"
 mkdir -p "$work/src" "$work/bin"
