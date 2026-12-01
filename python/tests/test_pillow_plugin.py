@@ -1,10 +1,11 @@
 import gzip
+import importlib.util
 import io
 import random
 import struct
 import tracemalloc
 import zlib
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import PIL
 import pytest
@@ -37,6 +38,27 @@ def test_register_as_default_optionally_enables_png_saves(tmp_path):
             library.assert_called_once_with()
             with Image.open(path) as decoded:
                 assert decoded.tobytes() == source.tobytes()
+
+
+def test_lastpng_rejects_animation_saves():
+    frames = [Image.new("RGB", (3, 2), color) for color in ("red", "blue")]
+    with pytest.raises(NotImplementedError, match="LastPNG animation encoding is not implemented yet"):
+        frames[0].save(io.BytesIO(), format="LASTPNG", save_all=True, append_images=frames[1:])
+
+
+def test_default_png_animation_saves_use_pillow():
+    frames = [Image.new("RGB", (3, 2), color) for color in ("red", "blue")]
+    with patch.dict(Image.OPEN), patch.dict(Image.DECODERS), patch.dict(Image.SAVE):
+        LastPNGImagePlugin.register_as_default()
+        fp = io.BytesIO()
+        with patch.object(LastPNGImagePlugin, "_library", side_effect=AssertionError("unexpected native encoding")):
+            frames[0].save(fp, format="PNG", save_all=True, append_images=frames[1:])
+        fp.seek(0)
+        with PngImagePlugin.PngImageFile(fp) as decoded:
+            assert decoded.n_frames == len(frames)
+            for index, frame in enumerate(frames):
+                decoded.seek(index)
+                assert decoded.tobytes() == frame.tobytes()
 
 
 @pytest.mark.parametrize("allow_truncated", [False, True])
@@ -788,11 +810,52 @@ def test_grayscale_sample_depth(mode, level):
     assert result.tobytes() == source.tobytes()
 
 
-def test_version_gate_before_pointer_access(monkeypatch):
-    monkeypatch.setattr(PIL, "__version__", "13.0.1")
-    with patch.object(Image.Image, "getim", side_effect=AssertionError):
-        with pytest.raises(OSError, match="unsupported Pillow ABI"):
-            encode(Image.new("RGB", (1, 1)))
+@pytest.fixture
+def plugin_at_version(monkeypatch):
+    def load(version):
+        monkeypatch.setattr(PIL, "__version__", version)
+        spec = importlib.util.spec_from_file_location("lastpng_version_test", LastPNGImagePlugin.__file__)
+        plugin = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(plugin)
+        return plugin
+
+    with patch.dict(Image.OPEN), patch.dict(Image.DECODERS), patch.dict(Image.SAVE), patch.dict(Image.SAVE_ALL):
+        yield load
+
+
+@pytest.mark.parametrize("suffix", [".post0", ".post3", ".dev0"])
+def test_version_suffixes_use_native_encoding_and_decoding(plugin_at_version, suffix):
+    plugin = plugin_at_version(PIL.__version__ + suffix)
+    plugin.register_as_default(encoder=False)
+    source = Image.new("RGB", (3, 2), (12, 34, 56))
+    fp = io.BytesIO()
+    with patch.object(plugin, "_library", wraps=plugin._library) as library:
+        source.save(fp, format="LASTPNG")
+        fp.seek(0)
+        with Image.open(fp) as decoded:
+            assert decoded.tobytes() == source.tobytes()
+        assert library.call_args_list == [call(), call("lastpng_decoder")]
+
+
+@pytest.mark.parametrize(("version", "layout"), [
+    ("11.99.7", "Imaging11 *"),
+    ("12.99.7.post0", "Imaging12 *"),
+    ("13.0.1", "Imaging12 *"),
+])
+def test_supported_pillow_major_versions_import(plugin_at_version, version, layout):
+    assert plugin_at_version(version)._PILLOW_LAYOUT == layout
+
+
+@pytest.mark.parametrize("version", ["10.9.9", "14.0.0", "14.0.0.post0"])
+def test_unsupported_pillow_version_rejected_on_import(plugin_at_version, version):
+    with pytest.raises(OSError, match="unsupported Pillow ABI"):
+        plugin_at_version(version)
+
+
+@pytest.mark.parametrize("version", ["13.0.0rc1", "13.0.0+custom"])
+def test_nonnumeric_version_components_rejected_on_import(plugin_at_version, version):
+    with pytest.raises(ValueError):
+        plugin_at_version(version)
 
 
 def test_metadata_and_icc_family():

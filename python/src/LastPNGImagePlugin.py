@@ -16,15 +16,21 @@ from _lastpng._abi import ffi
 
 # Audited prefixes from src/libImaging/Imaging.h up to and including image.
 _LAYOUTS = {
-    **dict.fromkeys(("11.0.0", "11.1.0", "11.2.1", "11.3.0"), "Imaging11 *"),
-    **dict.fromkeys(("12.0.0", "12.1.0", "12.1.1", "12.2.0", "12.3.0", "13.0.0"), "Imaging12 *"),
+    11: "Imaging11 *",
+    12: "Imaging12 *",
+    13: "Imaging12 *",
 }
+_PILLOW_VERSION = tuple(map(int, PIL.__version__.split(".")[:3]))
+_PILLOW_LAYOUT = _LAYOUTS.get(_PILLOW_VERSION[0]) if sys.implementation.name == "cpython" else None
+if _PILLOW_LAYOUT is None:
+    raise OSError(f"unsupported Pillow ABI: {sys.implementation.name} / Pillow {PIL.__version__}")
 
 
 @lru_cache(maxsize=2)
 def _library(stem="lastpng"):
     name = {"darwin": f"lib{stem}.dylib", "win32": f"{stem}.dll"}.get(sys.platform, f"lib{stem}.so")
-    return ffi.dlopen(str(Path(_abi.__file__).with_name(name)))
+    flags = 0 if sys.platform == "win32" else ffi.RTLD_NOW | ffi.RTLD_LOCAL
+    return ffi.dlopen(str(Path(_abi.__file__).with_name(name)), flags)
 
 
 def _raster(capsule, layout, size):
@@ -163,7 +169,7 @@ class _PngDecoder(ImageFile.PyDecoder):
     def decode(self, buffer):
         allow_truncated = ImageFile.LOAD_TRUNCATED_IMAGES
         capsule = self.im.ptr
-        raster = _raster(capsule, _LAYOUTS[PIL.__version__], self.im.size)
+        raster = _raster(capsule, _PILLOW_LAYOUT, self.im.size)
         pixel_bytes = {"1": 1, "P": 1, "L": 1, "I;16": 2, "RGB": 4, "RGBA": 4, "LA": 4}[self.im.mode]
         rows = ffi.cast("uint8_t *const *", raster.image) + self.state.yoff
         if self.state.xoff:
@@ -209,8 +215,7 @@ class _PngImageFile(PngImagePlugin.PngImageFile):
         return result
 
     def _open(self):
-        if sys.implementation.name == "cpython" and PIL.__version__ in _LAYOUTS:
-            self.fp = _SharedInput(self.fp)
+        self.fp = _SharedInput(self.fp)
         super()._open()
         if self.png.im_n_frames is None:
             self._unbuffer()
@@ -276,50 +281,49 @@ class _PngImageFile(PngImagePlugin.PngImageFile):
 
     def load_prepare(self):
         super().load_prepare()
-        if sys.implementation.name == "cpython" and PIL.__version__ in _LAYOUTS:
-            args = (None,)
-            if self.png.im_n_frames is not None:
-                allow_truncated = ImageFile.LOAD_TRUNCATED_IMAGES
-                state = getattr(self, "_lastpng_reader", None)
-                if state is None or state[0] is None or state[1] != allow_truncated:
-                    fp = self.fp
-                    fp.seek(self.tile[0][2])
-                    fp.rust_position = 0
-                    errors = []
+        args = (None,)
+        if self.png.im_n_frames is not None:
+            allow_truncated = ImageFile.LOAD_TRUNCATED_IMAGES
+            state = getattr(self, "_lastpng_reader", None)
+            if state is None or state[0] is None or state[1] != allow_truncated:
+                fp = self.fp
+                fp.seek(self.tile[0][2])
+                fp.rust_position = 0
+                errors = []
 
-                    @ffi.callback("int64_t(int64_t, int, uint8_t *, size_t)", error=-1)
-                    def stream_io(offset, whence, buffer, length):
-                        try:
-                            if buffer == ffi.NULL:
-                                fp.fp.seek(offset, whence)
-                                return fp.fp.tell()
-                            data = fp.read_at(offset, length)
-                            fp.rust_position = offset + len(data)
-                            ffi.buffer(buffer, length)[:len(data)] = data
-                            fp.discard()
-                            return len(data)
-                        except BaseException as error:
-                            errors.append(error)
-                            return -1
+                @ffi.callback("int64_t(int64_t, int, uint8_t *, size_t)", error=-1)
+                def stream_io(offset, whence, buffer, length):
+                    try:
+                        if buffer == ffi.NULL:
+                            fp.fp.seek(offset, whence)
+                            return fp.fp.tell()
+                        data = fp.read_at(offset, length)
+                        fp.rust_position = offset + len(data)
+                        ffi.buffer(buffer, length)[:len(data)] = data
+                        fp.discard()
+                        return len(data)
+                    except BaseException as error:
+                        errors.append(error)
+                        return -1
 
-                    library = _library("lastpng_decoder")
-                    error = ffi.new("char[256]")
-                    reader = library.lastpng_apng_new(stream_io, self.tell(), allow_truncated, error)
-                    if reader != ffi.NULL:
-                        # Keep the callback and its file alive until the Reader is destroyed.
-                        reader = ffi.gc(reader, lambda ptr, stream_io=stream_io: library.lastpng_apng_free(ptr))
-                    if errors:
-                        raise errors.pop()
-                    if reader == ffi.NULL:
-                        raise OSError(ffi.string(error).decode(errors="replace"))
-                    state = self._lastpng_reader = [reader, allow_truncated, errors]
-                # Pillow has already read the chunk header and any fdAT sequence number.
-                args = (self.png, state, self.tell(), self._PngImageFile__idat)
-            self.tile = [self.tile[0]._replace(
-                codec_name="lastpng_png",
-                args=args,
-            )]
-            self._PngImageFile__idat = 0
+                library = _library("lastpng_decoder")
+                error = ffi.new("char[256]")
+                reader = library.lastpng_apng_new(stream_io, self.tell(), allow_truncated, error)
+                if reader != ffi.NULL:
+                    # Keep the callback and its file alive until the Reader is destroyed.
+                    reader = ffi.gc(reader, lambda ptr, stream_io=stream_io: library.lastpng_apng_free(ptr))
+                if errors:
+                    raise errors.pop()
+                if reader == ffi.NULL:
+                    raise OSError(ffi.string(error).decode(errors="replace"))
+                state = self._lastpng_reader = [reader, allow_truncated, errors]
+            # Pillow has already read the chunk header and any fdAT sequence number.
+            args = (self.png, state, self.tell(), self._PngImageFile__idat)
+        self.tile = [self.tile[0]._replace(
+            codec_name="lastpng_png",
+            args=args,
+        )]
+        self._PngImageFile__idat = 0
 
 
 def _metadata(im, icc):
@@ -397,9 +401,7 @@ def _palette_and_transparency(im):
 
 
 def save(im, fp, filename):
-    layout = _LAYOUTS.get(PIL.__version__)
-    if sys.implementation.name != "cpython" or layout is None:
-        raise OSError(f"unsupported Pillow ABI: {sys.implementation.name} / Pillow {PIL.__version__}")
+    layout = _PILLOW_LAYOUT
     lib = _library()
     formats = {
         "RGB": (lib.LASTPNG_RGB, 8, lib.LASTPNG_RGBX),
@@ -469,7 +471,12 @@ def save(im, fp, filename):
         lib.lastpng_encoder_free(handle[0])
 
 
+def save_all(im, fp, filename):
+    raise NotImplementedError("LastPNG animation encoding is not implemented yet; use format='PNG' to save with Pillow")
+
+
 Image.register_save("LASTPNG", save)
+Image.register_save_all("LASTPNG", save_all)
 
 
 def register_as_default(encoder=True):
