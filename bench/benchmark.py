@@ -470,7 +470,7 @@ def main():
     parser.add_argument("--corpus-id", help="immutable external corpus identifier (requires --corpus)")
     parser.add_argument("--list", action="store_true", help="list saved series and commands to resume incomplete measurements without modifying the database")
     parser.add_argument("--linkage-only", action="store_true", help="record libpng adapter dependencies without measuring images")
-    parser.add_argument("--workers", type=int, choices=range(1, 11), default=4)
+    parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--warmup", type=float, default=1, metavar="SECONDS",
                         help="warm up all workers before measuring (default: 1 second)")
     parser.add_argument("--repeats", type=int, default=2, help="attempts per input within the pixel-data limit (default: 2)")
@@ -483,6 +483,8 @@ def main():
     parser.add_argument("--overwrite", action="store_true", help="clear entire selected encoder/preset series before measuring")
     parser.add_argument("--resume", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.workers < 1:
+        parser.error("use a positive worker count")
     if not math.isfinite(args.warmup) or args.warmup < 0:
         parser.error("--warmup must be a finite nonnegative number of seconds")
     if (args.corpus is None) != (args.corpus_id is None):

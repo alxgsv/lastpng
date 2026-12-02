@@ -12,6 +12,18 @@ from zlib_ng import zlib_ng
 
 
 class EncoderSelectionTests(unittest.TestCase):
+    def test_nonpositive_workers_fail_before_loading_native_libraries(self):
+        for value in ('0', '-1'):
+            with self.subTest(value=value), \
+                    patch('sys.argv', ['benchmark.py', '/tmp/unused.sqlite', '--workers', value]), \
+                    patch('sys.stderr', new_callable=io.StringIO) as stderr, \
+                    patch.object(benchmark, 'FFI') as ffi:
+                with self.assertRaises(SystemExit) as caught:
+                    benchmark.main()
+                self.assertEqual(caught.exception.code, 2)
+                self.assertIn('use a positive worker count', stderr.getvalue())
+                ffi.assert_not_called()
+
     def test_invalid_warmup_fails_before_loading_native_libraries(self):
         for value in ('-1', 'nan', 'inf'):
             with self.subTest(value=value), \

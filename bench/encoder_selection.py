@@ -36,7 +36,10 @@ class EncoderHelpFormatter(argparse.RawTextHelpFormatter):
         database = next((action for action in actions if action.dest == "database"), None)
         if usage is None and database is not None:
             formatter = copy(self)
-            formatter._prog = f"{self._prog} {self._format_actions_usage([database], groups)}"
+            formatter._prog = ""
+            database_usage = argparse.RawTextHelpFormatter._format_usage(
+                formatter, None, [database], groups, "").strip()
+            formatter._prog = f"{self._prog} {database_usage}"
             return argparse.RawTextHelpFormatter._format_usage(
                 formatter, usage, [action for action in actions if action is not database], groups, prefix)
         return super()._format_usage(usage, actions, groups, prefix)
