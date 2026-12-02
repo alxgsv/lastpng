@@ -111,7 +111,7 @@ class _SharedInput:
 class _PngDecoder(ImageFile.PyDecoder):
     _pulls_fd = True
 
-    def _static_png(self, allow_truncated):
+    def _decode_static(self, library, rows, stride, allow_truncated, error):
         # Bound the input at the next chunk header after the IDAT sequence.
         fp = self.fd
         fp.seek(-8, 1)
@@ -130,11 +130,32 @@ class _PngDecoder(ImageFile.PyDecoder):
         if allow_truncated:
             fp.seek(0, 2)
             end = min(end, fp.tell())
-        fp.seek(0)
-        data = fp.read(end) if allow_truncated else ImageFile._safe_read(fp, end)
+        errors = []
+
+        @ffi.callback("LastPngStreamIo", error=-1)
+        def stream_io(offset, whence, buffer, length):
+            try:
+                if buffer == ffi.NULL:
+                    return end + offset  # SeekFrom::End within the bounded stream
+                if offset >= end:
+                    return 0
+                if fp.tell() != offset:
+                    fp.seek(offset)
+                data = fp.read(min(length, end - offset))
+                ffi.buffer(buffer, length)[:len(data)] = data
+                return len(data)
+            except BaseException as exc:
+                errors.append(exc)
+                return -1
+
+        result = library.lastpng_decode_pillow_rows(
+            stream_io, rows, self.state.xsize, self.state.ysize, stride, allow_truncated, error,
+        )
+        if errors:
+            raise errors.pop()
         # Pillow's load_end starts at the final IDAT CRC and reads trailing metadata.
         fp.seek(end - 12 if len(header) == 8 else end)
-        return data
+        return result
 
     def _skip_apng_frame(self, length, allow_truncated):
         fp = self.fd
@@ -190,10 +211,8 @@ class _PngDecoder(ImageFile.PyDecoder):
                 if self.args[1][2]:
                     raise self.args[1][2].pop()
             else:
-                data = self._static_png(allow_truncated)
-                result = library.lastpng_decode_pillow_rows(
-                    data, len(data), rows, self.state.xsize, self.state.ysize,
-                    self.state.xsize * pixel_bytes, allow_truncated, error,
+                result = self._decode_static(
+                    library, rows, self.state.xsize * pixel_bytes, allow_truncated, error,
                 )
             if result:
                 raise OSError(ffi.string(error).decode(errors="replace"))
@@ -436,11 +455,10 @@ def save(im, fp, filename):
         raise ValueError(ffi.string(error.message).decode())
     try:
         result = lib.lastpng_encoder_output_info(handle[0])
-        callback_error = None
+        callback_errors = []
 
         @ffi.callback("lastpng_write_fn", error=-1)
         def write(context, data, size):
-            nonlocal callback_error
             try:
                 buf = ffi.buffer(data, size)
                 # The sink may retain bytes after the native buffer expires.
@@ -450,7 +468,7 @@ def save(im, fp, filename):
                     fp.write(buf[start:start + 65536])
                 return 0
             except BaseException as exc:
-                callback_error = exc
+                callback_errors.append(exc)
                 return -1
 
         fp.write(b"\x89PNG\r\n\x1a\n")
@@ -459,8 +477,8 @@ def save(im, fp, filename):
         for name, payload in before:
             PngImagePlugin.putchunk(fp, name, payload)
         if lib.lastpng_encoder_write_image_chunks(handle, write, ffi.NULL, error):
-            if callback_error is not None:
-                raise callback_error
+            if callback_errors:
+                raise callback_errors.pop()
             raise OSError(ffi.string(error.message).decode())
         for name, payload in after:
             PngImagePlugin.putchunk(fp, name, payload)

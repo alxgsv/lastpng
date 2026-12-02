@@ -1,9 +1,11 @@
+import gc
 import gzip
 import importlib.util
 import io
 import random
 import struct
 import tracemalloc
+import weakref
 import zlib
 from unittest.mock import Mock, call, patch
 
@@ -72,6 +74,24 @@ def test_static_png_uses_rust_with_either_truncated_loading_setting(rust_decoder
         with Image.open(fp) as decoded:
             assert decoded.tobytes() == source.tobytes()
     library.assert_called_once_with("lastpng_decoder")
+
+
+@pytest.mark.parametrize("allow_truncated", [False, True])
+def test_static_png_streams_compressed_data(rust_decoder, monkeypatch, allow_truncated):
+    monkeypatch.setattr(ImageFile, "LOAD_TRUNCATED_IMAGES", allow_truncated)
+    source = Image.frombytes("RGB", (512, 512), random.Random(371).randbytes(512 * 512 * 3))
+    fp = io.BytesIO()
+    source.save(fp, format="PNG", compress_level=0)
+    file_size = fp.tell()
+    with Image.open(fp) as decoded:
+        tracemalloc.start()
+        try:
+            decoded.load()
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert peak < file_size // 2
+        assert decoded.tobytes() == source.tobytes()
 
 
 @pytest.mark.parametrize(("depth", "color"), [
@@ -1003,12 +1023,22 @@ def test_reject_representation_chunk_before_output():
     assert fp.getvalue() == b""
 
 
-def test_output_callback_errors():
+def test_output_callback_error_propagates_and_releases_image():
     class Broken(io.BytesIO):
         def write(self, data):
             if data == b"IDAT":
                 raise BrokenPipeError("from sink")
             return super().write(data)
 
-    with pytest.raises(BrokenPipeError, match="from sink"):
-        Image.new("RGB", (1, 1)).save(Broken(), format="LASTPNG")
+    image = Image.new("RGB", (1, 1))
+    reference = weakref.ref(image)
+    gc_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        with pytest.raises(BrokenPipeError, match="from sink"):
+            image.save(Broken(), format="LASTPNG")
+        del image
+        assert reference() is None
+    finally:
+        if gc_enabled:
+            gc.enable()

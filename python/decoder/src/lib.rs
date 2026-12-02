@@ -1,6 +1,6 @@
 use png::{BitDepth, ColorType};
 use std::error::Error;
-use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::slice;
 
 fn unpack_low<const BITS: usize>(row: &mut [u8], width: usize, scale: u8) {
@@ -192,8 +192,7 @@ unsafe fn pillow_rows<R: BufRead + Seek>(
 // Private wheel ABI. The plugin pins input and destination while this call runs.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn lastpng_decode_pillow_rows(
-    data: *const u8,
-    len: usize,
+    stream_io: StreamIo,
     rows: *const *mut u8,
     width: u32,
     height: u32,
@@ -204,7 +203,10 @@ unsafe extern "C" fn lastpng_decode_pillow_rows(
     ffi_result(error, || unsafe {
         pillow_rows(
             &mut png_reader(
-                Cursor::new(slice::from_raw_parts(data, len)),
+                BufReader::new(PythonStream {
+                    io: stream_io,
+                    position: 0,
+                }),
                 allow_truncated != 0,
                 png::Limits::default(),
             )?,
