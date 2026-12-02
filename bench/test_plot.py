@@ -112,7 +112,7 @@ class PlotTests(unittest.TestCase):
                 self.assertTrue(all(label.get_fontweight() == 'normal' for label in ax.get_yticklabels()[1:]))
                 self.assertTrue(all(label.get_fontweight() == 'normal' for label in ax.get_xticklabels()))
             with self.subTest(minimum=minimum), patch.object(plt.Figure, 'savefig', check_figure):
-                plot.render(comparison, Path(tempfile.gettempdir()) / 'boundary-check.svg', 'test.sqlite')
+                plot.render(comparison, Path(tempfile.gettempdir()) / 'boundary-check.svg')
 
     @unittest.skipUnless(find_spec('matplotlib'), 'requires the plot extra')
     def test_coincident_presets_skip_labels_that_do_not_fit_near_the_point(self):
@@ -201,7 +201,7 @@ class PlotTests(unittest.TestCase):
             self.assertEqual(point.get_linestyle(), '-')
             self.assertEqual(point.get_marker(), 'o')
         with patch.object(plt.Figure, 'savefig', check_figure):
-            plot.render(comparison, Path(tempfile.gettempdir()) / 'interval-check.svg', 'test.sqlite', speed=True)
+            plot.render(comparison, Path(tempfile.gettempdir()) / 'interval-check.svg', speed=True)
 
     @unittest.skipUnless(find_spec('matplotlib'), 'requires the plot extra')
     def test_visible_clustered_preset_labels_stay_near_and_nearest_their_own_points(self):

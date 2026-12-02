@@ -145,7 +145,7 @@ def place_labels(fig, ax, groups, colors, speed=False):
 
     names = {'lastpng': 'LastPNG', 'imagezero': 'ImageZero', 'fnbli': 'fNBLI', 'oxipng': 'OxiPNG', 'zopflipng': 'ZopfliPNG'}
     for encoder in sorted(groups, key=lambda name: len(groups[name])):
-        artist = ax.text(0, 0, names.get(encoder, encoder), fontsize=15, weight='bold',
+        artist = ax.text(0, 0, names.get(encoder, encoder), fontsize=16, weight='bold',
                          color=colors[encoder], ha='center', va='center')
         extent = artist.get_window_extent(renderer)
         points = vertices[encoder]
@@ -193,7 +193,7 @@ def place_labels(fig, ax, groups, colors, speed=False):
         for index, point in enumerate(points):
             label = ax.annotate(point.preset, (xvalue(point), yvalue(point)), xytext=(0, 0),
                                 textcoords='offset points', ha='center', va='center',
-                                fontsize=11, color=colors[encoder],
+                                fontsize=12, color=colors[encoder],
                                 bbox=dict(boxstyle='round,pad=.04', fc='white', ec='none', alpha=.94))
             for radius in (12, 17, 23):
                 for angle in (90, -90, 45, -45, 135, -135, 0, 180, *range(-180, 180, 15)):
@@ -214,38 +214,32 @@ def place_labels(fig, ax, groups, colors, speed=False):
                 label.remove()
 
 
-def color_metrics(color):
-    hue, lightness, _ = colorsys.rgb_to_hls(*color)
-    angle = hue * 2 * math.pi
+def luminance(color):
     r, g, b = (channel / 12.92 if channel <= .04045 else ((channel + .055) / 1.055) ** 2.4
                for channel in color)
-    # Prioritize different hues over shades of the same color.
-    return ((math.cos(angle), math.sin(angle), lightness * .2),
-            .2126 * r + .7152 * g + .0722 * b)
+    return .2126 * r + .7152 * g + .0722 * b
 
 
 def encoder_colors(encoders):
     from matplotlib.colors import to_hex, to_rgb
 
     colors = {'lastpng': '#005EA7', 'webp': '#C52B36'}
-    # Allocate the full registry first so selections and series order do not change colors.
-    for index, name in enumerate(dict.fromkeys((*PRESETS, *sorted(encoders)))):
+    # Put AVIF, QOI and JPEG XL in the purple, ochre and green palette slots.
+    palette_order = ('png-zlib', 'png-ng', 'avif-aom', 'oxipng', 'rust-png', 'qoi', 'jxl')
+    for index, name in enumerate(dict.fromkeys((*palette_order, *PRESETS, *sorted(encoders)))):
         if name in colors:
             continue
-        used = [color_metrics(to_rgb(color))[0] for color in colors.values()]
-        candidates = []
-        for i in range(72):
-            color = colorsys.hls_to_rgb(((index * 72 + i) * .618033988749895) % 1,
-                                       .30 + .10 * (i % 3), .65 + .25 * (i % 2))
-            coordinates, luminance = color_metrics(color)
-            if luminance <= .18:
-                candidates.append((color, coordinates))
-        color, _ = max(candidates, key=lambda candidate: min(math.dist(candidate[1], other) for other in used))
-        colors[name] = to_hex(color)
+        hue = ((170 + index * 47) % 360) / 360
+        # Start with the hype-lab badge color and darken it for text on white.
+        for lightness in range(60, 0, -1):
+            color = to_hex(colorsys.hls_to_rgb(hue, lightness / 100, .90))
+            if luminance(to_rgb(color)) <= 1.05 / 4.5 - .05 and color not in colors.values():
+                colors[name] = color
+                break
     return {name: colors[name] for name in encoders}
 
 
-def render(comparison, output, database_name, speed=False, linear=False, title_prefix=None):
+def render(comparison, output, speed=False, linear=False, title_prefix=None):
     import matplotlib
     matplotlib.use('Agg')
     from matplotlib import pyplot as plt
@@ -254,18 +248,20 @@ def render(comparison, output, database_name, speed=False, linear=False, title_p
     plt.rcParams.update({
         'svg.fonttype': 'none', 'svg.hashsalt': 'encoder-comparison', 'font.size': 11,
         'axes.edgecolor': '#a6b2bd', 'xtick.color': '#445260', 'ytick.color': '#445260',
-        'axes.labelcolor': '#334655',
+        'axes.labelcolor': '#000000', 'axes.labelsize': 14, 'axes.labelpad': 7,
     })
-    fig, ax = plt.subplots(figsize=(14.6, 8))
-    fig.subplots_adjust(left=.06, right=.977, bottom=.105, top=.865)
+    export_dpi = 87.5
+    fig, ax = plt.subplots(figsize=(1280 / export_dpi, 768 / export_dpi))
+    fig.subplots_adjust(left=.06, right=.977, bottom=.065, top=.865)
     png_encoders = set(PRESETS).difference(NON_PNG)
     prefix = title_prefix if title_prefix is not None else (
         'PNG' if all(p.encoder in png_encoders for p in comparison.points) else 'Shared samples:')
     title = f'{prefix} size and encoding {"speed" if speed else "time"}'
-    fig.text(.06, .94, title, fontsize=24,
-             weight='bold', color='#172b3b')
-    fig.text(.06, .897, f'{comparison.cpu}   ·   {comparison.platform}   ·   '
-             f'{comparison.images:,} shared images   ·   {len(comparison.points)} presets',
+    header_left = 16 / 1280
+    fig.text(header_left, .94, title, fontsize=24,
+             weight='bold', color='#000000')
+    fig.text(header_left, .897, f'{comparison.cpu}   ·   {comparison.platform}   ·   '
+             f'{comparison.images:,} images   ·   {len(comparison.points)} presets',
              fontsize=12, color='#4d5c66')
     xvalue = lambda point: point.mpx_per_second if speed else point.seconds
     yvalue = lambda point: point.percent if speed else point.megabytes
@@ -316,12 +312,9 @@ def render(comparison, output, database_name, speed=False, linear=False, title_p
         ax.plot([xvalue(p) for p in points], [yvalue(p) for p in points],
                 color=colors[name], linewidth=.25, linestyle='-',
                 marker='o', markersize=5.7, markeredgewidth=0, zorder=3)
-    metric = 'Per-image medians; size: encoded / source raster' if speed else 'Encoded file sizes'
-    fig.text(.06, .025, f'Same successful samples for every point   ·   {metric}   ·   {database_name}',
-             fontsize=10, color='#62717c')
     place_labels(fig, ax, groups, colors, speed)
     output.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output, dpi=175, facecolor='white', metadata={'Date': None} if output.suffix == '.svg' else None)
+    fig.savefig(output, dpi=export_dpi, facecolor='white', metadata={'Date': None} if output.suffix == '.svg' else None)
     plt.close(fig)
 
 
@@ -376,7 +369,7 @@ def main():
         parser.error('--output must end in .svg or .png')
     try:
         comparison = load_comparison(args.database, args.encoder, args.speed)
-        render(comparison, args.output, args.database.name, args.speed, args.linear, args.title_prefix)
+        render(comparison, args.output, args.speed, args.linear, args.title_prefix)
     except (ValueError, sqlite3.Error) as error:
         parser.error(str(error))
     print(f'{comparison.images:,} shared images, {len(comparison.points)} presets -> {args.output}')
