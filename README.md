@@ -21,22 +21,21 @@ The benchmark measures in-memory PNG encoding on an Apple M4 Pro using a [1 GB t
 - **png-zlib** is libpng 1.6.59 built with zlib 1.4. Preset 6 selects zlib compression level 6.
 - **png-ng** is libpng 1.6.59 built with zlib-ng 2.3.3 for DEFLATE compression.
 - **oxipng** is the Rust PNG optimizer (10.2.1), called through its raw-image API.
-- **zopflipng** is the ZopfliPNG optimizer. It takes PNG bytes as input, so its timing includes decoding.
 
 <img src="docs/lastpng_png-zlib_png-ng_rust-png_oxipng.png"/>
 
-On this corpus, LastPNG level 1 is both faster and smaller than Rust's `png` fastest preset. Level 2 is over 12× faster than `libpng` with `zlib` at level 6, with comparable output size. Level 3 is about 10× faster than `libpng` with `zlib-ng` at level 9, producing roughly 6% smaller files. LastPNG outperforms OxiPNG on both time and size only at OxiPNG level 0. Higher OxiPNG levels use computationally expensive algorithms for which LastPNG does not yet have faster alternatives.
+On this corpus, LastPNG level 1 is 1.65× as fast as Rust's `png` fastest preset and produces files that are almost 10% smaller. Level 2 is nearly 16× as fast as `libpng` with `zlib` at level 6, with comparable output size. Level 3 is about 11× faster than `libpng` with `zlib-ng` at level 9, producing roughly 6% smaller files. LastPNG outperforms OxiPNG on both time and size only at OxiPNG level 0. Higher OxiPNG levels use computationally expensive algorithms for which LastPNG does not yet have faster alternatives.
 
 Practical frontier:
 
 | Encoder  | Preset | Encode (s) |   MB |
 | -------- | ------ | ---------: | ---: |
-| lastpng  | 1      |       2.94 | 1280 |
+| lastpng  | 1      |       2.43 | 1280 |
 | rust-png | fast   |       6.81 | 1167 |
-| lastpng  | 2      |       11.5 |  914 |
-| lastpng  | 3      |       26.5 |  837 |
-| lastpng  | 4      |       66.8 |  817 |
-| lastpng  | 5      |        278 |  777 |
+| lastpng  | 2      |       9.18 |  914 |
+| lastpng  | 3      |       23.3 |  837 |
+| lastpng  | 4      |       64.0 |  816 |
+| lastpng  | 5      |        277 |  777 |
 | oxipng   | 1      |        386 |  771 |
 
 

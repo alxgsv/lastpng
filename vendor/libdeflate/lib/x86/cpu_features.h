@@ -49,6 +49,7 @@
 #define X86_CPU_FEATURE_VPCLMULQDQ	(1 << 8)
 #define X86_CPU_FEATURE_AVX512VNNI	(1 << 9)
 #define X86_CPU_FEATURE_AVXVNNI		(1 << 10)
+#define X86_CPU_FEATURE_SSE4_1		(1 << 11)
 
 #if defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER)
 /* Runtime x86 CPU feature detection is supported. */
@@ -119,6 +120,12 @@ static inline u32 get_x86_cpu_features(void) { return 0; }
 #  define HAVE_AVX(features)		1
 #else
 #  define HAVE_AVX(features)		((features) & X86_CPU_FEATURE_AVX)
+#endif
+
+#ifdef __SSE4_1__
+#  define HAVE_SSE4_1(features)		1
+#else
+#  define HAVE_SSE4_1(features)		((features) & X86_CPU_FEATURE_SSE4_1)
 #endif
 
 #ifdef __AVX2__

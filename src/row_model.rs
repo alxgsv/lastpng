@@ -592,6 +592,19 @@ pub(crate) fn compress_with<S: Scorer>(
     bpp: usize,
     scorer: impl FnOnce(&[f32; 18], [f32; 2]) -> S,
 ) -> Option<Vec<u8>> {
+    crate::row_ops::with_paeth!(|filter_paeth| {
+        compress_with_paeth(image, source, bytes, bpp, scorer, &filter_paeth)
+    })
+}
+
+fn compress_with_paeth<S: Scorer>(
+    image: &RowImage<'_>,
+    source: &RowImage<'_>,
+    bytes: usize,
+    bpp: usize,
+    scorer: impl FnOnce(&[f32; 18], [f32; 2]) -> S,
+    filter_paeth: &impl Fn(&[u8], &[u8], &[u8], &[u8], &mut [u8]),
+) -> Option<Vec<u8>> {
     let height = image.height as usize;
     let size = (bytes + 1).checked_mul(height)?;
     if size > i32::MAX as usize {
@@ -628,7 +641,7 @@ pub(crate) fn compress_with<S: Scorer>(
             } else {
                 for (f, plane) in planes.chunks_exact_mut(stride).enumerate() {
                     plane[0] = f as u8;
-                    crate::filter_span(raw, above, bpp, f as u8, 0, &mut plane[1..]);
+                    crate::filter_span(raw, above, bpp, f as u8, 0, &mut plane[1..], filter_paeth);
                 }
                 counts.describe(&planes, stride)
             };
@@ -667,10 +680,11 @@ pub(crate) fn compress_with<S: Scorer>(
                             f as u8,
                             start,
                             &mut plane[1 + start..1 + end],
+                            filter_paeth,
                         );
                     }
                 } else {
-                    crate::filter_span(raw, above, bpp, f as u8, 0, &mut plane[1..]);
+                    crate::filter_span(raw, above, bpp, f as u8, 0, &mut plane[1..], filter_paeth);
                 }
             }
         }
@@ -708,7 +722,7 @@ pub(crate) fn compress_with<S: Scorer>(
         );
         let winner = &mut planes[f * stride..(f + 1) * stride];
         if sparse {
-            crate::filter_span(raw, above, bpp, f as u8, 0, &mut winner[1..]);
+            crate::filter_span(raw, above, bpp, f as u8, 0, &mut winner[1..], filter_paeth);
         }
         filtered.extend_from_slice(winner);
         if hidden {

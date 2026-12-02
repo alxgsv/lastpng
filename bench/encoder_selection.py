@@ -21,6 +21,7 @@ PRESETS = {
 NON_PNG = ("imagezero", "fnbli", "webp", "avif-aom", "jxl", "qoi")
 DEFAULT_PRESETS = {
     **PRESETS,
+    "zopflipng": ("default",),
     "spng-miniz": PRESETS["spng-miniz"][1:],
     "spng-ng": PRESETS["spng-ng"][1:],
     "avif-aom": PRESETS["avif-aom"][:9],

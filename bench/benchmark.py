@@ -3,6 +3,7 @@ import argparse
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -64,6 +65,7 @@ def select_encoders(values):
 
 
 NATIVE_CDEF = """
+    void warmup_cpu(double seconds);
     typedef struct { const unsigned char *data; size_t size; } BufferView;
     typedef struct {
         uint32_t width, height, depth, color;
@@ -469,6 +471,8 @@ def main():
     parser.add_argument("--list", action="store_true", help="list saved series and commands to resume incomplete measurements without modifying the database")
     parser.add_argument("--linkage-only", action="store_true", help="record libpng adapter dependencies without measuring images")
     parser.add_argument("--workers", type=int, choices=range(1, 11), default=4)
+    parser.add_argument("--warmup", type=float, default=1, metavar="SECONDS",
+                        help="warm up all workers before measuring (default: 1 second)")
     parser.add_argument("--repeats", type=int, default=2, help="attempts per input within the pixel-data limit (default: 2)")
     parser.add_argument("--repeat-max-mb", type=int, default=2, help="repeat inputs up to this many decimal MB of packed pixels (default: 2)")
     parser.add_argument("--min-pixels", type=int, default=0, help="minimum width times height (inclusive)")
@@ -479,6 +483,8 @@ def main():
     parser.add_argument("--overwrite", action="store_true", help="clear entire selected encoder/preset series before measuring")
     parser.add_argument("--resume", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if not math.isfinite(args.warmup) or args.warmup < 0:
+        parser.error("--warmup must be a finite nonnegative number of seconds")
     if (args.corpus is None) != (args.corpus_id is None):
         parser.error("use --corpus and --corpus-id together")
     if args.corpus is not None:
@@ -670,6 +676,10 @@ def main():
     with (ThreadPoolExecutor(args.workers) as pool,
           tqdm(total=complete + len(jobs), initial=complete, unit="obs",
                desc="Measurements", smoothing=0.03) as progress):
+        if jobs and args.warmup:
+            progress.write(f"Warming up {args.workers} workers for {args.warmup:g} seconds")
+            for _ in range(args.workers):
+                pool.submit(rust.warmup_cpu, args.warmup)
         futures = set()
         buffered = []
         deadline = 0

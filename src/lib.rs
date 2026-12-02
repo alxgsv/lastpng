@@ -19,6 +19,7 @@ pub use encode::*;
 mod palette;
 pub(crate) mod row_deflate;
 pub(crate) mod row_model;
+pub(crate) mod row_ops;
 mod tiny;
 mod ultrafast;
 
@@ -330,6 +331,7 @@ pub(crate) fn filter_span(
     filter: u8,
     start: usize,
     dst: &mut [u8],
+    filter_paeth: &impl Fn(&[u8], &[u8], &[u8], &[u8], &mut [u8]),
 ) {
     let end = start + dst.len();
     let first = bpp.clamp(start, end);
@@ -349,19 +351,28 @@ pub(crate) fn filter_span(
                 *v = x.wrapping_sub(b);
             }
         }
-        3 | 4 => {
+        3 => {
             for i in 0..prefix {
-                dst[i] = bytes[i].wrapping_sub(if filter == 3 { up[i] / 2 } else { up[i] });
+                dst[i] = bytes[i].wrapping_sub(up[i] / 2);
             }
             for (i, v) in dst[prefix..].iter_mut().enumerate() {
                 let x = first + i;
-                let left = raw[x - bpp];
-                let pred = if filter == 3 {
-                    ((left as u16 + above[x] as u16) / 2) as u8
-                } else {
-                    paeth(left, above[x], above[x - bpp])
-                };
+                let pred = ((raw[x - bpp] as u16 + above[x] as u16) / 2) as u8;
                 *v = raw[x].wrapping_sub(pred);
+            }
+        }
+        4 => {
+            for i in 0..prefix {
+                dst[i] = bytes[i].wrapping_sub(up[i]);
+            }
+            if first < end {
+                filter_paeth(
+                    &raw[first..end],
+                    &above[first..end],
+                    &raw[first - bpp..end - bpp],
+                    &above[first - bpp..end - bpp],
+                    &mut dst[prefix..],
+                );
             }
         }
         _ => unreachable!(),
@@ -374,6 +385,19 @@ fn bigram_rows(
     stride: usize,
     bpp: usize,
     above: &[u8],
+) -> Vec<u8> {
+    row_ops::with_paeth!(|filter_paeth| {
+        bigram_rows_with(layout, data, stride, bpp, above, &filter_paeth)
+    })
+}
+
+fn bigram_rows_with(
+    layout: PixelLayout,
+    data: &[&[u8]],
+    stride: usize,
+    bpp: usize,
+    above: &[u8],
+    filter_paeth: &impl Fn(&[u8], &[u8], &[u8], &[u8], &mut [u8]),
 ) -> Vec<u8> {
     let mut output = Vec::with_capacity(data.len() * (stride + 1));
     // A new generation counts each adjacent byte pair once per filter and row.
@@ -395,7 +419,7 @@ fn bigram_rows(
                 generation += 1;
                 candidate[0] = filter;
                 let dst = &mut candidate[1..];
-                filter_span(row, prev, bpp, filter, 0, dst);
+                filter_span(row, prev, bpp, filter, 0, dst, filter_paeth);
                 let mut count = 0;
                 for pair in candidate.windows(2) {
                     let key = usize::from(u16::from_le_bytes([pair[0], pair[1]]));
@@ -585,6 +609,19 @@ fn filter_rows<const SAMPLED: bool>(
     bpp: usize,
     above: &[u8],
 ) -> Vec<u8> {
+    row_ops::with_paeth!(|filter_paeth| {
+        filter_rows_with::<SAMPLED>(layout, data, stride, bpp, above, &filter_paeth)
+    })
+}
+
+fn filter_rows_with<const SAMPLED: bool>(
+    layout: PixelLayout,
+    data: &[&[u8]],
+    stride: usize,
+    bpp: usize,
+    above: &[u8],
+    filter_paeth: &impl Fn(&[u8], &[u8], &[u8], &[u8], &mut [u8]),
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() * (stride + 1));
     layout.visit_rows(data, above, |y, row, prev| {
         if row == prev {
@@ -624,18 +661,15 @@ fn filter_rows<const SAMPLED: bool>(
                 }
                 2 => out.extend(row.iter().zip(prev).map(|(v, b)| v.wrapping_sub(*b))),
                 3 => {
-                    let first = bpp.min(stride);
-                    out.extend((0..first).map(|x| row[x].wrapping_sub(prev[x])));
-                    out.extend(
-                        (first..stride).map(|x| {
-                            row[x].wrapping_sub(paeth(row[x - bpp], prev[x], prev[x - bpp]))
-                        }),
-                    );
+                    let start = out.len();
+                    out.resize(start + stride, 0);
+                    filter_span(row, prev, bpp, 4, 0, &mut out[start..], filter_paeth);
                 }
-                _ => out.extend((0..stride).map(|x| {
-                    let a = x.checked_sub(bpp).map_or(0, |j| row[j]);
-                    row[x].wrapping_sub(((a as u16 + prev[x] as u16) / 2) as u8)
-                })),
+                _ => {
+                    let start = out.len();
+                    out.resize(start + stride, 0);
+                    filter_span(row, prev, bpp, 3, 0, &mut out[start..], filter_paeth);
+                }
             }
         }
     });
@@ -652,10 +686,7 @@ fn reduce(
     let data = image.rows;
     match image.color {
         ColorType::Grayscale => {
-            if !data
-                .iter()
-                .all(|row| row.iter().all(|&v| v == 0 || v == 255))
-            {
+            if !row_ops::all_bilevel(data) {
                 return None;
             }
             let width = image.width as usize;
@@ -690,9 +721,19 @@ fn reduce(
                 return Some((ColorType::Grayscale, BitDepth::Eight, gray));
             }
             if channels == 4 {
-                let mut rgb = Vec::with_capacity(image.width as usize * image.height as usize * 3);
-                for p in pixels {
-                    rgb.extend_from_slice(&p[..3]);
+                let mut rgb = vec![0; image.width as usize * image.height as usize * 3];
+                for (row, dst) in data
+                    .iter()
+                    .zip(rgb.chunks_exact_mut(image.width as usize * 3))
+                {
+                    for (dst, &[r, g, b, _]) in dst
+                        .as_chunks_mut::<3>()
+                        .0
+                        .iter_mut()
+                        .zip(row.as_chunks::<4>().0)
+                    {
+                        *dst = [r, g, b];
+                    }
                 }
                 return Some((ColorType::Rgb, BitDepth::Eight, rgb));
             }
@@ -1588,6 +1629,44 @@ mod tests {
                 assert_eq!(exact_scores(&row, &prev, bpp), expected);
             }
         }
+    }
+
+    #[test]
+    fn filter_spans_match_scalar_at_pixel_and_vector_boundaries() {
+        row_ops::with_paeth!(|filter_paeth| {
+            let row: Vec<_> = (0..160).map(|x| (x * 71 + x / 17) as u8).collect();
+            let prev: Vec<_> = (0..160).map(|x| (x * 31 + x / 29) as u8).collect();
+            for bpp in [1usize, 2, 3, 4, 6, 8] {
+                for filter in 0..5 {
+                    let expected: Vec<_> = (0..row.len())
+                        .map(|x| {
+                            let a = x.checked_sub(bpp).map_or(0, |i| row[i]);
+                            let b = prev[x];
+                            let c = x.checked_sub(bpp).map_or(0, |i| prev[i]);
+                            let prediction = match filter {
+                                0 => 0,
+                                1 => a,
+                                2 => b,
+                                3 => ((a as u16 + b as u16) / 2) as u8,
+                                _ => paeth(a, b, c),
+                            };
+                            row[x].wrapping_sub(prediction)
+                        })
+                        .collect();
+                    for start in [0, 1, bpp - 1, bpp, 17] {
+                        for len in [0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127] {
+                            let mut dst = vec![0xaa; len];
+                            filter_span(&row, &prev, bpp, filter, start, &mut dst, &filter_paeth);
+                            assert_eq!(
+                                dst,
+                                expected[start..start + len],
+                                "bpp={bpp}, filter={filter}, start={start}, len={len}"
+                            );
+                        }
+                    }
+                }
+            }
+        });
     }
 
     #[test]

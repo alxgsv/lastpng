@@ -13,6 +13,18 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 mod native;
 mod verify;
 
+#[unsafe(no_mangle)]
+pub extern "C" fn warmup_cpu(seconds: f64) {
+    let start = Instant::now();
+    let mut data = [1u64; 1024];
+    while start.elapsed().as_secs_f64() < seconds {
+        for value in std::hint::black_box(&mut data) {
+            *value = value.wrapping_mul(6364136223846793005).rotate_left(13);
+        }
+    }
+    std::hint::black_box(data);
+}
+
 // Preserve the wire representation of tRNS, including 16-bit keys for low-depth inputs.
 fn chunk<'a>(mut png: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
     png = png.get(8..)?;

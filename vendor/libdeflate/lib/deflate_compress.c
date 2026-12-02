@@ -3400,75 +3400,49 @@ deflate_set_initial_costs(struct libdeflate_compressor *c,
  * end node is computed and the match/literal choice that begins that path is
  * saved.
  */
+struct deflate_match_cost {
+	u32 cost;
+	u32 length;
+	u32 next_length;
+};
+
+typedef void (*deflate_price_paths_func_t)(struct libdeflate_compressor *, u32,
+					 const struct lz_match *);
+
+#define PRICE_PATHS deflate_price_paths_generic
+#define ATTRIBUTES
+#include "deflate_price_paths_template.h"
+
+/* Include architecture-specific implementations, as for Adler-32. */
+#if defined(ARCH_ARM64)
+#  include "arm/deflate_price_paths_impl.h"
+#elif defined(ARCH_X86_32) || defined(ARCH_X86_64)
+#  include "x86/deflate_price_paths_impl.h"
+#endif
+
+#ifndef DEFAULT_PRICE_PATHS
+#  define DEFAULT_PRICE_PATHS deflate_price_paths_generic
+#endif
+
+#ifdef arch_select_price_paths_func
+static void dispatch_price_paths(struct libdeflate_compressor *c, u32 block_length,
+				 const struct lz_match *cache_ptr);
+static volatile deflate_price_paths_func_t deflate_price_paths = dispatch_price_paths;
+
 static void
-deflate_price_paths(struct libdeflate_compressor *c,
-			   const u32 block_length,
-			   const struct lz_match *cache_ptr)
+dispatch_price_paths(struct libdeflate_compressor *c, u32 block_length,
+		      const struct lz_match *cache_ptr)
 {
-	struct deflate_optimum_node *end_node =
-		&c->p.n.optimum_nodes[block_length];
-	struct deflate_optimum_node *cur_node = end_node;
+	deflate_price_paths_func_t f = arch_select_price_paths_func();
 
-	cur_node->cost_to_end = 0;
-	do {
-		unsigned num_matches;
-		u32 literal;
-		u32 best_cost_to_end;
-
-		cur_node--;
-		cache_ptr--;
-
-		num_matches = cache_ptr->length;
-		literal = cache_ptr->offset;
-
-		/* It's always possible to choose a literal. */
-		best_cost_to_end = c->p.n.costs.literal[literal] +
-				   (cur_node + 1)->cost_to_end;
-		cur_node->item = (literal << OPTIMUM_OFFSET_SHIFT) | 1;
-
-		/* Also consider matches if there are any. */
-		if (num_matches) {
-			const struct lz_match *match;
-			u32 len;
-			u32 offset;
-			u32 offset_slot;
-			u32 offset_cost;
-			u32 cost_to_end;
-
-			/*
-			 * Consider each length from the minimum
-			 * (DEFLATE_MIN_MATCH_LEN) to the length of the longest
-			 * match found at this position.  For each length, we
-			 * consider only the smallest offset for which that
-			 * length is available.  Although this is not guaranteed
-			 * to be optimal due to the possibility of a larger
-			 * offset costing less than a smaller offset to code,
-			 * this is a very useful heuristic.
-			 */
-			match = cache_ptr - num_matches;
-			len = DEFLATE_MIN_MATCH_LEN;
-			do {
-				offset = match->offset;
-				offset_slot = c->p.n.offset_slot_full[offset];
-				offset_cost =
-					c->p.n.costs.offset_slot[offset_slot];
-				do {
-					cost_to_end = offset_cost +
-						c->p.n.costs.length[len] +
-						(cur_node + len)->cost_to_end;
-					if (cost_to_end < best_cost_to_end) {
-						best_cost_to_end = cost_to_end;
-						cur_node->item = len |
-							(offset <<
-							 OPTIMUM_OFFSET_SHIFT);
-					}
-				} while (++len <= match->length);
-			} while (++match != cache_ptr);
-			cache_ptr -= num_matches;
-		}
-		cur_node->cost_to_end = best_cost_to_end;
-	} while (cur_node != &c->p.n.optimum_nodes[0]);
+	if (f == NULL)
+		f = DEFAULT_PRICE_PATHS;
+	deflate_price_paths = f;
+	f(c, block_length, cache_ptr);
 }
+#else
+#define deflate_price_paths DEFAULT_PRICE_PATHS
+#endif
 
 static void
 deflate_find_min_cost_path(struct libdeflate_compressor *c,

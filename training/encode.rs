@@ -111,7 +111,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             let train = mode == "train";
             if train {
-                capture::label_bands(image, bytes, bpp).unwrap();
+                row_ops::with_paeth!(|filter_paeth| {
+                    capture::label_bands(image, bytes, bpp, &filter_paeth).unwrap();
+                });
             }
             let h = image.height as usize;
             let n = h.min(if train { 192 } else { 96 });

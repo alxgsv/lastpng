@@ -40,7 +40,12 @@ impl Scorer for Capture<'_> {
 }
 
 /// Price five filter sequences independently on each 32-row band.
-pub fn label_bands(image: &RowImage<'_>, bytes: usize, bpp: usize) -> std::io::Result<()> {
+pub fn label_bands(
+    image: &RowImage<'_>,
+    bytes: usize,
+    bpp: usize,
+    filter_paeth: &impl Fn(&[u8], &[u8], &[u8], &[u8], &mut [u8]),
+) -> std::io::Result<()> {
     let mut filters = BufWriter::new(File::create("filters.bin")?);
     let mut costs = BufWriter::new(File::create("costs.bin")?);
     let stride = bytes + 1;
@@ -52,7 +57,7 @@ pub fn label_bands(image: &RowImage<'_>, bytes: usize, bpp: usize) -> std::io::R
     for (y, raw) in image.rows.iter().copied().enumerate() {
         for (f, plane) in planes.chunks_exact_mut(stride).enumerate() {
             plane[0] = f as u8;
-            filter_span(raw, above, bpp, f as u8, 0, &mut plane[1..]);
+            filter_span(raw, above, bpp, f as u8, 0, &mut plane[1..], filter_paeth);
         }
         let [a, b, c] = counts.describe(&planes, stride).vote;
         for (band, f) in bands.iter_mut().zip([0, 1, a, b, c]) {

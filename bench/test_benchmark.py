@@ -12,6 +12,17 @@ from zlib_ng import zlib_ng
 
 
 class EncoderSelectionTests(unittest.TestCase):
+    def test_invalid_warmup_fails_before_loading_native_libraries(self):
+        for value in ('-1', 'nan', 'inf'):
+            with self.subTest(value=value), \
+                    patch('sys.argv', ['benchmark.py', '/tmp/unused.sqlite', '--warmup', value]), \
+                    patch('sys.stderr', new_callable=io.StringIO), \
+                    patch.object(benchmark, 'FFI') as ffi:
+                with self.assertRaises(SystemExit) as caught:
+                    benchmark.main()
+                self.assertEqual(caught.exception.code, 2)
+                ffi.assert_not_called()
+
     @unittest.skipUnless(hasattr(argparse.HelpFormatter, '_set_color'), 'requires argparse color support')
     def test_short_encoder_help_retains_native_argparse_colors(self):
         parser = argparse.ArgumentParser(formatter_class=benchmark.EncoderHelpFormatter, color=True)
@@ -53,6 +64,8 @@ class EncoderSelectionTests(unittest.TestCase):
         self.assertEqual(benchmark.select_encoders(['avif-aom:9,10', 'jxl:11']),
                          {'avif-aom': ('9', '10'), 'jxl': ('11',)})
         self.assertEqual(benchmark.select_encoders(['fnbli']), {'fnbli': ('default',)})
+        self.assertEqual(benchmark.select_encoders(['zopflipng']), {'zopflipng': ('default',)})
+        self.assertEqual(benchmark.select_encoders(['zopflipng:5']), {'zopflipng': ('5',)})
         for encoder in ('spng-miniz', 'spng-ng'):
             self.assertEqual(benchmark.select_encoders(None)[encoder], tuple(map(str, range(1, 10))))
             self.assertEqual(benchmark.select_encoders([encoder]), {encoder: tuple(map(str, range(1, 10)))})

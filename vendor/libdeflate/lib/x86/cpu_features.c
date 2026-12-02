@@ -74,6 +74,7 @@ read_xcr(u32 index)
 
 static const struct cpu_feature x86_cpu_feature_table[] = {
 	{X86_CPU_FEATURE_SSE2,		"sse2"},
+	{X86_CPU_FEATURE_SSE4_1,		"sse4.1"},
 	{X86_CPU_FEATURE_PCLMULQDQ,	"pclmulqdq"},
 	{X86_CPU_FEATURE_AVX,		"avx"},
 	{X86_CPU_FEATURE_AVX2,		"avx2"},
@@ -162,6 +163,8 @@ void libdeflate_init_x86_cpu_features(void)
 		family += (a >> 20) & 0xff;
 	if (d & (1 << 26))
 		features |= X86_CPU_FEATURE_SSE2;
+	if (c & (1 << 19))
+		features |= X86_CPU_FEATURE_SSE4_1;
 	/*
 	 * No known CPUs have pclmulqdq without sse4.1, so in practice code
 	 * targeting pclmulqdq can use sse4.1 instructions.  But to be safe,

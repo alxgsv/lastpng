@@ -44,7 +44,7 @@ python benchmark.py fnbli-amd64.sqlite --encoder fnbli
 | spng-miniz / spng-ng | 1–9; explicit 0 | libspng 0.7.4 with miniz 3.1.2 / zlib-ng 2.3.3; PGO; default filter selection |
 | rust-png | fastest, fast, 1–5, balanced, 7–8, high | balanced = 6; high = 9 |
 | oxipng | 0–6 | Hidden-color optimization enabled |
-| zopflipng | default, 5 | Default: 15 iterations on small images, 5 on large; preset 5: always 5. Lossy transparent enabled; lossy 8-bit disabled |
+| zopflipng | default, 5 (explicit) | Default: 15 iterations on small images, 5 on large; preset 5: always 5. Lossy transparent enabled; lossy 8-bit disabled |
 | imagezero | default | Opaque RGB/RGBA8 only; dimensions ≤16,384 |
 | fnbli | default | Docker Linux amd64 with AVX2; opaque RGB/Gray8; dimensions ≤32,000 |
 | webp | 0–9 | Lossless `cwebp -z N`; dimensions ≤16,383 |
@@ -89,6 +89,8 @@ uv run --project bench bench/benchmark.py bench/full-arm64.sqlite --list
 The listing shows completed, successful, unsupported, failed and missing measurements per series, relative to the corpus images stored in the database. It ends with resume commands for incomplete series, preserving workers and repeat settings. Run those commands on the saved platform and CPU; unavailable presets are listed without a command.
 
 Timing includes encoder setup, internal transformations, compression and output allocation. Input reading, preparation and verification are excluded; **ZopfliPNG also times PNG decoding**. Every attempt is pixel-verified: dimensions and alpha must match; RGB must match at nonzero alpha for PNG and WebP, everywhere for other formats.
+
+The CPU warms up for one second on all workers before measurements. Warmup time is excluded from results; use `--warmup SECONDS` to change the duration or `--warmup 0` to disable it.
 
 By default, inputs ≤2 MB of packed pixels get two attempts; larger inputs get one (`--repeats`, `--repeat-max-mb`). The fastest verified attempt supplies both time and size.
 
