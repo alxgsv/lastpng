@@ -304,7 +304,10 @@ def render(comparison, output, speed=False, linear=False, title_prefix=None):
     ax.set_axisbelow(True)
     ax.tick_params(which='both', length=0, pad=5)
     ax.spines[['top', 'right']].set_visible(False)
-    groups = {name: sorted((p for p in comparison.points if p.encoder == name), key=xvalue)
+    preset_order = {(encoder, preset): index for encoder, presets in PRESETS.items()
+                    for index, preset in enumerate(presets)}
+    groups = {name: sorted((p for p in comparison.points if p.encoder == name),
+                          key=lambda p: (preset_order.get((p.encoder, p.preset), math.inf), xvalue(p)))
               for name in dict.fromkeys(p.encoder for p in comparison.points)}
     colors = encoder_colors(groups)
     for name in groups:

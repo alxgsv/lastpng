@@ -68,16 +68,21 @@ class EncoderSelectionTests(unittest.TestCase):
                 benchmark.main()
         self.assertIn('{' + ','.join(benchmark.PRESETS) + '}[:PRESET,...]', stderr.getvalue())
 
-    def test_defaults_preserve_png_selection_and_expert_level_exclusions(self):
+    def test_defaults_exclude_slow_and_explicit_presets(self):
         self.assertEqual(benchmark.select_encoders(None),
                          {e: p for e, p in benchmark.DEFAULT_PRESETS.items() if e not in benchmark.NON_PNG})
         self.assertEqual(benchmark.select_encoders(['avif-aom', 'jxl']),
-                         {'avif-aom': tuple(map(str, range(9))), 'jxl': tuple(map(str, range(1, 11)))})
-        self.assertEqual(benchmark.select_encoders(['avif-aom:9,10', 'jxl:11']),
-                         {'avif-aom': ('9', '10'), 'jxl': ('11',)})
+                         {'avif-aom': ('7', '8', '9'), 'jxl': tuple(map(str, range(1, 8)))})
+        self.assertEqual(benchmark.select_encoders(['oxipng', 'webp']),
+                         {'oxipng': ('0', '1', '2'), 'webp': tuple(map(str, range(9)))})
+        self.assertEqual(benchmark.select_encoders(['avif-aom:9', 'jxl:11']),
+                         {'avif-aom': ('9',), 'jxl': ('11',)})
         self.assertEqual(benchmark.select_encoders(['fnbli']), {'fnbli': ('default',)})
         self.assertEqual(benchmark.select_encoders(['zopflipng']), {'zopflipng': ('default',)})
+        self.assertEqual(benchmark.select_encoders(['zopflipng:default']), {'zopflipng': ('default',)})
         self.assertEqual(benchmark.select_encoders(['zopflipng:5']), {'zopflipng': ('5',)})
+        self.assertEqual(benchmark.select_encoders(['oxipng:3,4,5,6', 'webp:9', 'avif-aom:0,6', 'jxl:8,9,10']),
+                         {'oxipng': ('3', '4', '5', '6'), 'webp': ('9',), 'avif-aom': ('0', '6'), 'jxl': ('8', '9', '10')})
         for encoder in ('spng-miniz', 'spng-ng'):
             self.assertEqual(benchmark.select_encoders(None)[encoder], tuple(map(str, range(1, 10))))
             self.assertEqual(benchmark.select_encoders([encoder]), {encoder: tuple(map(str, range(1, 10)))})
@@ -92,7 +97,7 @@ class EncoderSelectionTests(unittest.TestCase):
                          {'lastpng': benchmark.PRESETS['lastpng']})
 
     def test_invalid_selections_fail_before_loading_native_libraries(self):
-        for selection in ('unknown', 'lastpng:fastest', 'lastpng:', ':1', 'lastpng:1,,2'):
+        for selection in ('unknown', 'lastpng:fastest', 'lastpng:', ':1', 'lastpng:1,,2', 'avif-aom:10'):
             with self.subTest(selection=selection), patch('sys.argv', ['benchmark.py', 'test.sqlite', '--encoder', selection]), \
                     patch('sys.stderr', new_callable=io.StringIO), patch.object(benchmark, 'load_rust') as load:
                 with self.assertRaises(SystemExit) as caught:

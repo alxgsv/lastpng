@@ -14,7 +14,7 @@ PRESETS = {
     "imagezero": ("default",),
     "fnbli": ("default",),
     "webp": tuple(map(str, range(10))),
-    "avif-aom": tuple(map(str, range(11))),
+    "avif-aom": tuple(map(str, range(10))),
     "jxl": tuple(map(str, range(1, 12))),
     "qoi": ("default",),
 }
@@ -24,8 +24,10 @@ DEFAULT_PRESETS = {
     "zopflipng": ("default",),
     "spng-miniz": PRESETS["spng-miniz"][1:],
     "spng-ng": PRESETS["spng-ng"][1:],
-    "avif-aom": PRESETS["avif-aom"][:9],
-    "jxl": PRESETS["jxl"][:-1],
+    "oxipng": PRESETS["oxipng"][:3],
+    "webp": PRESETS["webp"][:9],
+    "avif-aom": ("7", "8", "9"),
+    "jxl": PRESETS["jxl"][:7],
 }
 ENCODER_METAVAR = ("{" + ",".join(PRESETS) + "}[:PRESET,...]", "NAME[:PRESET,...]")
 PRESET_HELP = "\n".join(f"{encoder}:{','.join(presets)}" for encoder, presets in PRESETS.items())

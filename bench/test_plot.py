@@ -10,6 +10,27 @@ import plot
 
 class PlotTests(unittest.TestCase):
     @unittest.skipUnless(find_spec('matplotlib'), 'requires the plot extra')
+    def test_lines_follow_preset_order_when_times_and_speeds_are_nonmonotonic(self):
+        import matplotlib
+        matplotlib.use('Agg')
+
+        points = [plot.Point('jxl', preset, seconds, size, speed, percent)
+                  for preset, seconds, size, speed, percent in (
+                      ('10', 7, 80, 3, 80), ('5', 3, 100, 6, 100),
+                      ('4', 4, 110, 5, 110), ('6', 6, 90, 4, 90))]
+        comparison = plot.Comparison(points, 4, 'CPU', 'linux/amd64')
+        with tempfile.TemporaryDirectory() as directory:
+            for speed in (False, True):
+                with self.subTest(speed=speed):
+                    def check_figure(fig, *args, **kwargs):
+                        ax, = fig.axes
+                        line, = ax.lines
+                        self.assertEqual(list(line.get_xdata()), [5, 6, 4, 3] if speed else [4, 3, 6, 7])
+                        self.assertEqual(list(line.get_ydata()), [110, 100, 90, 80])
+                    with patch('matplotlib.figure.Figure.savefig', check_figure), patch.object(plot, 'place_labels'):
+                        plot.render(comparison, Path(directory) / 'order.png', speed=speed)
+
+    @unittest.skipUnless(find_spec('matplotlib'), 'requires the plot extra')
     def test_encoder_colors_preserve_lastpng_webp_and_registered_colors_across_selections(self):
         colors = plot.encoder_colors(plot.PRESETS)
         self.assertEqual(colors['lastpng'], '#005EA7')
@@ -196,8 +217,8 @@ class PlotTests(unittest.TestCase):
             self.assertEqual(len(ax.patches), 0)
             point, = ax.lines
             self.assertEqual(point.get_color(), '#005EA7')
-            self.assertEqual(list(point.get_xdata()), [25, 50])
-            self.assertEqual(list(point.get_ydata()), [6.25, 12.5])
+            self.assertEqual(list(point.get_xdata()), [50, 25])
+            self.assertEqual(list(point.get_ydata()), [12.5, 6.25])
             self.assertEqual(point.get_linestyle(), '-')
             self.assertEqual(point.get_marker(), 'o')
         with patch.object(plt.Figure, 'savefig', check_figure):
@@ -244,8 +265,11 @@ class PlotTests(unittest.TestCase):
     def test_default_presets_exclude_explicit_levels_from_the_shared_sample_set(self):
         defaults = {'spng-miniz': tuple(map(str, range(1, 10))),
                     'spng-ng': tuple(map(str, range(1, 10))),
-                    'avif-aom': tuple(map(str, range(9))),
-                    'jxl': tuple(map(str, range(1, 11)))}
+                    'avif-aom': ('7', '8', '9'),
+                    'jxl': tuple(map(str, range(1, 8))),
+                    'oxipng': ('0', '1', '2'),
+                    'webp': tuple(map(str, range(9))),
+                    'zopflipng': ('default',)}
         with tempfile.TemporaryDirectory() as directory:
             database = Path(directory) / 'defaults.sqlite'
             with sqlite3.connect(database) as db:
@@ -268,9 +292,13 @@ class PlotTests(unittest.TestCase):
             for encoder, presets in defaults.items():
                 comparison = plot.load_comparison(database, [encoder])
                 self.assertEqual({p.preset for p in comparison.points}, set(presets))
-            comparison = plot.load_comparison(database, ['spng-miniz:0', 'spng-ng:0', 'avif-aom:9,10', 'jxl:11'])
+            comparison = plot.load_comparison(database, ['spng-miniz:0', 'spng-ng:0', 'avif-aom:0,6,9',
+                                                         'jxl:8,9,10,11', 'oxipng:3,4,5,6', 'webp:9', 'zopflipng:5'])
             self.assertEqual({(p.encoder, p.preset) for p in comparison.points},
-                             {('spng-miniz', '0'), ('spng-ng', '0'), ('avif-aom', '9'), ('avif-aom', '10'), ('jxl', '11')})
+                             {('spng-miniz', '0'), ('spng-ng', '0'), ('avif-aom', '0'), ('avif-aom', '6'),
+                              ('avif-aom', '9'), ('jxl', '8'), ('jxl', '9'), ('jxl', '10'), ('jxl', '11'),
+                              ('oxipng', '3'), ('oxipng', '4'), ('oxipng', '5'), ('oxipng', '6'),
+                              ('webp', '9'), ('zopflipng', '5')})
             self.assertEqual(comparison.images, 1)
 
     def test_size_axis_starts_at_zero_only_within_33_percent_of_its_height(self):

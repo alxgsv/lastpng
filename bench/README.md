@@ -60,22 +60,22 @@ python benchmark.py fnbli-amd64.sqlite --encoder fnbli
 | png-zlib / png-ng | 1–9 | libpng with zlib / zlib-ng; adaptive filters |
 | spng-miniz / spng-ng | 1–9; explicit 0 | libspng 0.7.4 with miniz 3.1.2 / zlib-ng 2.3.3; default filter selection |
 | rust-png | fastest, fast, 1–5, balanced, 7–8, high | balanced = 6; high = 9 |
-| oxipng | 0–6 | Hidden-color optimization enabled |
+| oxipng | 0–2; explicit 3–6 | Hidden-color optimization enabled |
 | zopflipng | default, 5 (explicit) | Default: 15 iterations on small images, 5 on large; preset 5: always 5. Lossy transparent enabled; lossy 8-bit disabled |
 | imagezero | default | Opaque RGB/RGBA8 only; dimensions ≤16,384 |
 | fnbli | default | Linux amd64 with AVX2; opaque RGB/Gray8; dimensions ≤32,000 |
-| webp | 0–9 | Lossless `cwebp -z N`; dimensions ≤16,383 |
-| avif-aom | 0–8; explicit 9–10 | Lossless AOM; 0 slowest. Reversible YCgCo-Re for RGB, monochrome for grayscale; dimensions ≤65,536 |
-| jxl | 1–10; explicit 11 | Lossless JPEG XL; higher effort is slower; supports 16-bit samples |
+| webp | 0–8; explicit 9 | Lossless `cwebp -z N`; dimensions ≤16,383 |
+| avif-aom | 7–9; explicit 0–6 | Lossless AOM; 0 slowest. Reversible YCgCo-Re for RGB, monochrome for grayscale; dimensions ≤65,536 |
+| jxl | 1–7; explicit 8–11 | Lossless JPEG XL; higher effort is slower; supports 16-bit samples |
 | qoi | default | Fewer than 400 million pixels |
 
-`avif-aom` uses reversible YCgCo-Re (8-bit RGB → 10-bit 4:4:4) because an eight-image, single-threaded pilot at speed 6 produced 14.8% smaller output than GBR, with slower encoding. Stock `avifenc --lossless` defaults to GBR/identity and speed 6. Here, `--encoder avif-aom` selects speeds 0–8 by default. [avifenc defaults](https://github.com/AOMediaCodec/libavif/blob/main/apps/avifenc.c).
+`avif-aom` uses reversible YCgCo-Re (8-bit RGB → 10-bit 4:4:4) because an eight-image, single-threaded pilot at speed 6 produced 14.8% smaller output than GBR, with slower encoding. Stock `avifenc --lossless` defaults to GBR/identity and speed 6. Here, `--encoder avif-aom` selects speeds 7–9 by default. [avifenc defaults](https://github.com/AOMediaCodec/libavif/blob/main/apps/avifenc.c).
 
 Filter images with `--min-pixels` or `--raw-bytes-below`. Input conversion and eligibility follow the policy below.
 
 ```sh
 uv run --project bench bench/benchmark.py bench/full-arm64.sqlite \
-    --encoder avif-aom:9,10 --workers 4
+    --encoder avif-aom:9 --workers 4
 ```
 
 `make -C bench iteration` rebuilds and overwrites LastPNG in `bench/iteration-<arch>.sqlite`: L1–4 use 4 workers and default repeats; L5–6 use 8 workers and one repeat.
