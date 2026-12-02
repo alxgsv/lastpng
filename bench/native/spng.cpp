@@ -10,9 +10,9 @@
 extern "C" const char* encoder_version(const char*) {
     static const std::string version = std::string(spng_version_string()) +
 #ifdef SPNG_USE_MINIZ
-        " + miniz " BENCH_MINIZ_VERSION " PGO";
+        " + miniz " BENCH_MINIZ_VERSION;
 #else
-        " + zlib-ng " ZLIBNG_VERSION " PGO";
+        " + zlib-ng " ZLIBNG_VERSION;
 #endif
     return version.c_str();
 }

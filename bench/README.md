@@ -4,13 +4,30 @@ Compare LastPNG and reference encoders on the PNG corpus. Each encoder is single
 
 ## Build and run
 
-**Linux amd64:** use a native amd64 host for timings. Docker mounts the checkout and saves databases in `bench/`.
+**Linux (Debian/Ubuntu):** Rust and uv must be installed separately.
+
+```sh
+sudo apt-get update
+sudo apt-get install -y build-essential cmake curl pkg-config python3 python3-venv \
+    libwebp-dev libaom-dev liblcms2-dev
+git submodule update --init corpus
+uv sync --project bench --locked
+bash bench/build/build.sh
+uv run --project bench bench/benchmark.py /tmp/lastpng-linux.sqlite \
+    --encoder lastpng png-zlib png-ng spng-miniz spng-ng rust-png oxipng \
+    zopflipng imagezero fnbli webp avif-aom jxl qoi
+```
+
+The build includes fNBLI on Linux x86_64; running it requires AVX2. On other architectures, omit `fnbli` from the benchmark command. Check existing `bench/full-amd64.sqlite` or `bench/full-arm64.sqlite` results with `--list` before measuring. Use a separate database for new results.
+
+**Linux amd64 with Docker:** use a native amd64 host for timings. Docker mounts the checkout.
 
 ```sh
 git submodule update --init corpus
 make -C bench docker_build docker_shell
 # Inside the container:
-python benchmark.py full-amd64.sqlite
+cargo build --lib --release --locked
+python benchmark.py /work/bench-linux.sqlite
 ```
 
 **macOS arm64:**
@@ -27,7 +44,7 @@ Rebuild after moving the checkout.
 
 Benchmarks use `corpus/main.jsonl` by default. Select a manifest explicitly with `--manifest corpus/main.jsonl` or `--manifest corpus/subset.jsonl` (paths are relative to the current directory). Image paths inside either manifest remain relative to the corpus directory. `--corpus` and `--corpus-id` still select an external corpus and its immutable identifier.
 
-fNBLI is built only in the Linux amd64 Docker image and requires AVX2. Inside the container, run:
+fNBLI is built on Linux amd64 and requires AVX2. Inside the container, run:
 
 ```sh
 python benchmark.py fnbli-amd64.sqlite --encoder fnbli
@@ -41,12 +58,12 @@ python benchmark.py fnbli-amd64.sqlite --encoder fnbli
 |---|---|---|
 | lastpng | 1–6 | L6 experimental |
 | png-zlib / png-ng | 1–9 | libpng with zlib / zlib-ng; adaptive filters |
-| spng-miniz / spng-ng | 1–9; explicit 0 | libspng 0.7.4 with miniz 3.1.2 / zlib-ng 2.3.3; PGO; default filter selection |
+| spng-miniz / spng-ng | 1–9; explicit 0 | libspng 0.7.4 with miniz 3.1.2 / zlib-ng 2.3.3; default filter selection |
 | rust-png | fastest, fast, 1–5, balanced, 7–8, high | balanced = 6; high = 9 |
 | oxipng | 0–6 | Hidden-color optimization enabled |
 | zopflipng | default, 5 (explicit) | Default: 15 iterations on small images, 5 on large; preset 5: always 5. Lossy transparent enabled; lossy 8-bit disabled |
 | imagezero | default | Opaque RGB/RGBA8 only; dimensions ≤16,384 |
-| fnbli | default | Docker Linux amd64 with AVX2; opaque RGB/Gray8; dimensions ≤32,000 |
+| fnbli | default | Linux amd64 with AVX2; opaque RGB/Gray8; dimensions ≤32,000 |
 | webp | 0–9 | Lossless `cwebp -z N`; dimensions ≤16,383 |
 | avif-aom | 0–8; explicit 9–10 | Lossless AOM; 0 slowest. Reversible YCgCo-Re for RGB, monochrome for grayscale; dimensions ≤65,536 |
 | jxl | 1–10; explicit 11 | Lossless JPEG XL; higher effort is slower; supports 16-bit samples |
@@ -55,8 +72,6 @@ python benchmark.py fnbli-amd64.sqlite --encoder fnbli
 `avif-aom` uses reversible YCgCo-Re (8-bit RGB → 10-bit 4:4:4) because an eight-image, single-threaded pilot at speed 6 produced 14.8% smaller output than GBR, with slower encoding. Stock `avifenc --lossless` defaults to GBR/identity and speed 6. Here, `--encoder avif-aom` selects speeds 0–8 by default. [avifenc defaults](https://github.com/AOMediaCodec/libavif/blob/main/apps/avifenc.c).
 
 Filter images with `--min-pixels` or `--raw-bytes-below`. Input conversion and eligibility follow the policy below.
-
-Both libspng builds train PGO on `corpus/subset.jsonl`, in manifest order: levels 0, 4 for miniz and 0, 1, 6 for zlib-ng. PGO covers libspng and its compression library; training runs during the build and does not write benchmark results.
 
 ```sh
 uv run --project bench bench/benchmark.py bench/full-arm64.sqlite \
@@ -74,7 +89,7 @@ Rust `png` decodes all inputs. Lossless conversion is allowed when the target co
 - AVIF and JPEG XL retain grayscale and expand palettes, using monochrome and palette coding tools. AVIF expands low-depth grayscale to 8 bits. JPEG XL retains its depth.
 - WebP, QOI, AVIF and JPEG XL expand `tRNS` to alpha.
 - ImageZero targets RGB photographs. Grayscale, palette and nonopaque inputs are discarded.
-- fNBLI retains grayscale and expands palettes, including low-depth grayscale expanded to 8 bits. Nonopaque inputs are discarded. The Docker build pins NBLI v0.4 sources (GPLv3); encoding uses AVX2 on eligible images and disables optional CRC32.
+- fNBLI retains grayscale and expands palettes, including low-depth grayscale expanded to 8 bits. Nonopaque inputs are discarded. The build pins NBLI v0.4 sources (GPLv3); encoding uses AVX2 on eligible images and disables optional CRC32.
 
 Fully opaque alpha may be removed for non-PNG codecs. Preparation preserves 16-bit depth, so 8-bit-only codecs discard all 16-bit sources. Inputs outside the listed codec limits are also recorded as `unsupported`, with zero attempts, and skipped on resume.
 

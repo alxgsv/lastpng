@@ -8,7 +8,6 @@ iteration:
 
 .PHONY: docker_build docker_shell
 docker_build:
-	python3 build/prepare-spng-training.py .build/spng-training
 	docker build --platform linux/amd64 -f build/Dockerfile -t lastpng-bench:amd64 .
 
 docker_shell:
