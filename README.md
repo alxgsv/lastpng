@@ -1,4 +1,6 @@
-LastPNG is a Rust PNG encoder with six compression levels, a C API, and a Pillow plugin. It can change the palette, bit depth, and color type to save space. Alpha and visible colors are preserved. RGB values in fully transparent pixels may change.
+LastPNG is a high-performance lossless PNG encoder in Rust, with six compression levels, a C API, and a Pillow plugin. It is up to 16 times faster than `libpng` with `zlib` and up to 5 times faster than Rust's `png` crate, with comparable output sizes. The fastest preset achieves a throughput of 4.34 GB/s on a single Apple M4 Pro core, with an 8.23:1 compression ratio. [See the full benchmark results below.](#full-corpus-comparison)
+
+LastPNG automatically chooses the palette, bit depth, and color type to save space. Alpha and visible colors are preserved. RGB values in fully transparent pixels may change.
 
 | Preset | Rust level | When to use it |
 |---:|---|---|
@@ -50,15 +52,16 @@ All encoders below are compared on the same 4,035 images supported by every form
 
 <img src="docs/lastpng_webp_qoi_jxl_avif-aom.png"/>
 
-LastPNG level 1 is about 2.4× faster than QOI at nearly the same output size. Lossless JPEG XL effort 1 takes about 1.5× as long as LastPNG level 2 but produces 10% smaller files; it is both faster and smaller than LastPNG level 3. Lossless WebP occupies much of the middle of the practical frontier, while JPEG XL efforts 7–9 produce the smallest files shown. Lossless AVIF is uncompetitive on this corpus: preset 3 takes about 18× as long as LastPNG level 6 for just 0.2% smaller output. None of the AVIF presets shown reaches the practical frontier.
+LastPNG level 1 is about 2.9× faster than QOI at nearly the same output size. Lossless JPEG XL effort 1 takes about 1.8× as long as LastPNG level 2 but produces 10% smaller files. It is both faster and smaller than LastPNG level 3. Lossless WebP occupies much of the middle of the practical frontier, while JPEG XL efforts 7–9 produce the smallest files shown. Lossless AVIF is uncompetitive on this corpus, with preset 3 taking about 18× as long as LastPNG level 6 for just 0.2% smaller output. None of the AVIF presets shown reaches the practical frontier.
 
 Practical frontier:
 
 | Encoder | Preset | Encode (s) |   MB |
 | ------- | ------ | ---------: | ---: |
-| lastpng | 1      |       2.81 | 1129 |
-| lastpng | 2      |       10.5 |  789 |
+| lastpng | 1      |       2.31 | 1129 |
+| lastpng | 2      |       8.41 |  789 |
 | jxl     | 1      |       15.5 |  710 |
+| lastpng | 4      |       60.1 |  695 |
 | webp    | 1      |        127 |  549 |
 | webp    | 2      |        176 |  531 |
 | webp    | 3      |        221 |  514 |

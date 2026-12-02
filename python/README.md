@@ -1,6 +1,10 @@
 # LastPNG for Pillow
 
-LastPNG makes reading and saving PNG images in Pillow faster and optimizes file size by choosing the palette, bit depth, and color type automatically. Output remains standard PNG, preserving visible colors and transparency; RGB values in fully transparent pixels may change. Reading supports PNG and APNG, with Pillow handling metadata and animation composition.
+The LastPNG Pillow plugin bundles the LastPNG encoder and a PNG/APNG decoder based on Rust's `png` crate. It accelerates image loading and PNG saving through Pillow's standard API. You can select LastPNG explicitly when saving or register it as the default PNG reader and writer, with Pillow handling metadata and animation composition.
+
+The LastPNG encoder is written in Rust and offers six compression levels and a C API. It is up to 16 times faster than `libpng` with `zlib` and up to 5 times faster than Rust's `png` crate, with comparable output sizes. The fastest preset achieves a throughput of 4.34 GB/s on a single Apple M4 Pro core, with an 8.23:1 compression ratio. [See the full benchmark results.](https://github.com/homm/lastpng#full-corpus-comparison)
+
+LastPNG automatically chooses the palette, bit depth, and color type to save space. Output remains standard PNG, preserving visible colors and transparency. RGB values in fully transparent pixels may change.
 
 ## Installation
 
