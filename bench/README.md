@@ -15,7 +15,7 @@ uv sync --project bench --locked
 bash bench/build/build.sh
 uv run --project bench bench/benchmark.py /tmp/lastpng-linux.sqlite \
     --encoder lastpng png-zlib png-ng spng-miniz spng-ng rust-png oxipng \
-    zopflipng imagezero fnbli webp avif-aom jxl qoi
+    zopflipng imagezero fnbli webp avif-aom jxl jixel qoi
 ```
 
 The build includes fNBLI on Linux x86_64; running it requires AVX2. On other architectures, omit `fnbli` from the benchmark command. Check existing `bench/full-amd64.sqlite` or `bench/full-arm64.sqlite` results with `--list` before measuring. Use a separate database for new results.
@@ -52,7 +52,7 @@ python benchmark.py fnbli-amd64.sqlite --encoder fnbli
 
 ## Encoders and selection
 
-`--encoder` accepts multiple names with optional presets, for example `lastpng:1,2,3 webp:5,6`. Omitted, it selects the eight PNG encoders. A name without presets selects all listed levels except those marked explicit.
+`--encoder` accepts multiple names with optional presets, for example `lastpng:1,2,3 webp:5,6`. Omitted, it selects the eight PNG encoders. A name without presets selects all listed levels except those marked explicit. Use `NAME:all` (for example, `jxl:all` or `avif-aom:all`) to select every supported preset, including explicit levels. Add `:all` to apply this to every named encoder, for example `jxl jixel :all`. Used alone, `:all` selects every listed encoder with every preset; it is the only accepted form without an encoder name. In `plot.py`, both shortcuts select saved presets instead of supported presets.
 
 | Encoder | Presets | Settings / limits |
 |---|---|---|
@@ -67,6 +67,7 @@ python benchmark.py fnbli-amd64.sqlite --encoder fnbli
 | webp | 0–8; explicit 9 | Lossless `cwebp -z N`; dimensions ≤16,383 |
 | avif-aom | 7–9; explicit 0–6 | Lossless AOM; 0 slowest. RGB/GBR identity in 8-bit 4:4:4, monochrome for grayscale; dimensions ≤65,536 |
 | jxl | 1–7; explicit 8–11 | Lossless JPEG XL; higher effort is slower; supports 16-bit samples |
+| jixel | fast, medium; explicit medium-slow, slow, extra-slow | jixel 0.5.14 lossless JPEG XL; one thread; supports 16-bit samples; verified with libjxl |
 | qoi | default | Fewer than 400 million pixels |
 
 Filter images with `--min-pixels` or `--raw-bytes-below`. Input conversion and eligibility follow the policy below.
@@ -85,6 +86,7 @@ Rust `png` decodes all inputs. Lossless conversion is allowed when the target co
 - PNG encoders receive original rows and metadata. ZopfliPNG receives original PNG bytes and decodes them inside its API.
 - WebP and QOI expand grayscale and palettes to RGB/RGBA, using their color-correlation and indexing tools.
 - AVIF and JPEG XL retain grayscale and expand palettes, using monochrome and palette coding tools. AVIF expands low-depth grayscale to 8 bits. JPEG XL retains its depth.
+- jixel retains grayscale and 16-bit samples; low-depth grayscale is expanded to 8 bits. Palettes and `tRNS` are expanded. Its 16-bit byte-order conversion is included in encoding time.
 - WebP, QOI, AVIF and JPEG XL expand `tRNS` to alpha.
 - ImageZero targets RGB photographs. Grayscale, palette and nonopaque inputs are discarded.
 - fNBLI retains grayscale and expands palettes, including low-depth grayscale expanded to 8 bits. Nonopaque inputs are discarded. The build pins NBLI v0.4 sources (GPLv3); encoding uses AVX2 on eligible images and disables optional CRC32.
@@ -113,7 +115,7 @@ Rerun to resume: completed/unsupported files are skipped, failures and interrupt
 
 ## Results and plots
 
-The plot tool also prints a Markdown table of Pareto-frontier time/size tradeoffs. It marks a candidate worth keeping when it saves at least 1% per doubling of time relative to the last retained point. This report always uses total time and size; it does not filter the graph.
+The plot tool prints `Encoder:preset` and `OK Done total` for the selected series, followed by a Markdown table of Pareto-frontier time/size tradeoffs. It marks a candidate worth keeping when it saves at least 1% per doubling of time relative to the last retained point. This report always uses total time and size; it does not filter the graph.
 
 ```sh
 uv run --project bench --extra plot bench/plot.py bench/full-arm64.sqlite \

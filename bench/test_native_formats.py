@@ -36,7 +36,7 @@ class NativeFormatTests(unittest.TestCase):
         return os.fsencode(path)
 
     def check_encoder(self, name, presets):
-        adapter = benchmark.BIN / f'{name}.{benchmark.LIB_EXT}'
+        adapter = benchmark.BIN / f'{"jxl" if name == "jixel" else name}.{benchmark.LIB_EXT}'
         if not adapter.exists():
             self.skipTest(f'build the {name} adapter first')
         library = self.ffi.dlopen(str(adapter))
@@ -56,7 +56,7 @@ class NativeFormatTests(unittest.TestCase):
                           self.png(6, 8, reference, width=3)))
         cases.append((self.png(0, 1, b'\x80', transparency=b'\0\x01'),
                       self.png(6, 8, bytes([255, 255, 255, 0]))))
-        if name == 'jxl':
+        if name in ('jxl', 'jixel'):
             cases.append((exact16, source))
         else:
             unsupported.append(exact16)
@@ -76,8 +76,12 @@ class NativeFormatTests(unittest.TestCase):
         opaque = self.png(6, 8, bytes([11, 22, 33, 255]))
         cases.append((opaque, opaque))
         inexact16 = self.png(6, 16, bytes([0, 1, 18, 52, 171, 205, 0, 0]))
-        if name == 'jxl':
+        if name in ('jxl', 'jixel'):
             cases.append((inexact16, inexact16))
+            for color, pixels in ((0, b'\x12\x34'), (2, b'\x12\x34\xab\xcd\x00\x01'),
+                                   (4, b'\x12\x34\x56\x78')):
+                path = self.png(color, 16, pixels)
+                cases.append((path, path))
         else:
             unsupported.append(inexact16)
         changed = self.png(6, 8, rgba[:4] + bytes([253]) + rgba[5:], width=2)
@@ -100,6 +104,9 @@ class NativeFormatTests(unittest.TestCase):
 
     def test_jxl_lossless_at_every_effort(self):
         self.check_encoder('jxl', tuple(map(str, range(1, 12))))
+
+    def test_jixel_lossless_at_every_speed(self):
+        self.check_encoder('jixel', benchmark.PRESETS['jixel'])
 
     def test_qoi_lossless_and_unsupported_samples(self):
         self.check_encoder('qoi', ('default',))
@@ -223,10 +230,10 @@ class NativeFormatTests(unittest.TestCase):
 
     def test_preparation_preserves_sample_depth_and_removes_opaque_alpha(self):
         source = self.png(6, 16, bytes([17, 17, 34, 34, 51, 51, 255, 255]))
-        for name in ('jxl', 'webp', 'avif-aom', 'qoi', 'imagezero', 'fnbli'):
+        for name in ('jxl', 'jixel', 'webp', 'avif-aom', 'qoi', 'imagezero', 'fnbli'):
             owner, view, error = self.ffi.new('void**'), self.ffi.new('ImageView*'), self.ffi.new('char[1501]')
             result = self.rust.prepare_native_source(name.encode(), source, owner, view, error, len(error))
-            if name == 'jxl':
+            if name in ('jxl', 'jixel'):
                 try:
                     self.assertEqual(result, 0)
                     self.assertEqual((view.depth, view.color), (16, 2))

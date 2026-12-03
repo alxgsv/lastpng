@@ -27,16 +27,17 @@ class Comparison:
     platform: str
 
 
-def load_comparison(database, selectors, speed=False):
-    selected = parse_selectors(selectors)
+def load_comparison(database, selectors, speed=False, report=False):
     with sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True) as db:
         db.execute('BEGIN')
+        rows = db.execute('''SELECT id,corpus,os,arch,cpu,encoder,preset FROM benchmark_series
+            ORDER BY encoder,preset''').fetchall()
+        available_presets = {}
+        for row in rows:
+            available_presets.setdefault(row[5], []).append(row[6])
+        selected = parse_selectors(selectors, available_presets)
         if not selected:
-            selected = dict.fromkeys(row[0] for row in db.execute(
-                "SELECT DISTINCT encoder FROM benchmark_series WHERE preset NOT LIKE 'retired-%' ORDER BY encoder"))
-        placeholders = ','.join('?' for _ in selected)
-        rows = db.execute(f'''SELECT id,corpus,os,arch,cpu,encoder,preset FROM benchmark_series
-            WHERE encoder IN ({placeholders}) ORDER BY encoder,preset''', tuple(selected)).fetchall()
+            selected = dict.fromkeys(available_presets)
         series = []
         for encoder, presets in selected.items():
             available = [row for row in rows if row[5] == encoder]
@@ -48,8 +49,7 @@ def load_comparison(database, selectors, speed=False):
                     raise ValueError(f'unknown presets for {encoder}: {", ".join(sorted(missing))}')
             if presets is None:
                 defaults = DEFAULT_PRESETS.get(encoder)
-                series.extend(row for row in available if not row[6].startswith('retired-')
-                              and (defaults is None or row[6] in defaults))
+                series.extend(row for row in available if defaults is None or row[6] in defaults)
             else:
                 series.extend(row for row in available if row[6] in presets)
         if not series:
@@ -60,6 +60,20 @@ def load_comparison(database, selectors, speed=False):
         _, operating_system, architecture, cpu = environments.pop()
         ids = [row[0] for row in series]
         placeholders = ','.join('?' for _ in ids)
+        if report:
+            total = db.execute('SELECT count(*) FROM images WHERE corpus=?', (series[0][1],)).fetchone()[0]
+            counts = {series_id: (ok, done) for series_id, ok, done in db.execute(f'''SELECT m.series_id,
+                sum(m.status='ok'),count(*) FROM measurements m
+                JOIN images i ON i.path=m.path AND i.corpus=?
+                WHERE m.series_id IN ({placeholders}) AND m.status IN ('ok','unsupported')
+                GROUP BY m.series_id''', (series[0][1], *ids))}
+            table = [['Encoder:preset', 'OK Done total', 'Default'],
+                     *[[f'{row[5]}:{row[6]}', f'{counts.get(row[0], (0, 0))[0]} {counts.get(row[0], (0, 0))[1]} {total}',
+                        '+' if row[6] in DEFAULT_PRESETS.get(row[5], ()) else ''] for row in series]]
+            widths = [max(map(len, column)) for column in zip(*table)]
+            for row in table:
+                print('  '.join(value.rjust(width) if i == 1 else value.ljust(width)
+                                for i, (value, width) in enumerate(zip(row, widths))).rstrip(), flush=True)
         shared_sql = f'''WITH shared AS (
                 SELECT path FROM measurements
                 WHERE series_id IN ({placeholders}) AND status='ok' AND encode_ns>0 AND png_bytes>0
@@ -223,7 +237,7 @@ def luminance(color):
 def encoder_colors(encoders):
     from matplotlib.colors import to_hex, to_rgb
 
-    colors = {'lastpng': '#005EA7', 'webp': '#C52B36'}
+    colors = {'lastpng': '#005EA7', 'webp': '#C52B36', 'jixel': '#A61E64'}
     # Put AVIF, QOI and JPEG XL in the purple, ochre and green palette slots.
     palette_order = ('png-zlib', 'png-ng', 'avif-aom', 'oxipng', 'rust-png', 'qoi', 'jxl')
     for index, name in enumerate(dict.fromkeys((*palette_order, *PRESETS, *sorted(encoders)))):
@@ -371,7 +385,7 @@ def main():
     if args.output.suffix not in ('.svg', '.png'):
         parser.error('--output must end in .svg or .png')
     try:
-        comparison = load_comparison(args.database, args.encoder, args.speed)
+        comparison = load_comparison(args.database, args.encoder, args.speed, report=True)
         render(comparison, args.output, args.speed, args.linear, args.title_prefix)
     except (ValueError, sqlite3.Error) as error:
         parser.error(str(error))

@@ -50,7 +50,7 @@ fn normalize(image: &mut Prepared, encoder: &str) -> bool {
     if encoder == "imagezero" && !matches!(image.source_color, ColorType::Rgb | ColorType::Rgba) {
         return false;
     }
-    if encoder != "jxl" && image.frame.bit_depth == BitDepth::Sixteen {
+    if !matches!(encoder, "jxl" | "jixel") && image.frame.bit_depth == BitDepth::Sixteen {
         return false;
     }
     let sample = if image.frame.bit_depth == BitDepth::Sixteen {
@@ -179,6 +179,75 @@ pub unsafe extern "C" fn prepare_native_source(
 pub unsafe extern "C" fn free_native_source(source: *mut NativeSource) {
     unsafe {
         drop(Box::from_raw(source));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn encode_jixel(
+    preset: *const c_char,
+    source: *const NativeSource,
+    data: *mut *mut u8,
+    size: *mut usize,
+    error: *mut u8,
+    error_len: usize,
+) -> i64 {
+    unsafe {
+        ffi_result(error, error_len, || {
+            let speed = match CStr::from_ptr(preset).to_str()? {
+                "fast" => jixel::Speed::Fast,
+                "medium" => jixel::Speed::Medium,
+                "medium-slow" => jixel::Speed::MediumSlow,
+                "slow" => jixel::Speed::Slow,
+                "extra-slow" => jixel::Speed::ExtraSlow,
+                _ => return Err("unknown jixel preset".into()),
+            };
+            let image = &(*source).image;
+            let (w, h) = (image.frame.width as usize, image.frame.height as usize);
+            let start = std::time::Instant::now();
+            let config = jixel::EncodeConfig::default()
+                .with_lossless(true)
+                .with_num_threads(1)
+                .with_speed(speed);
+            let bytes = if image.frame.bit_depth == png::BitDepth::Sixteen {
+                let samples: Vec<_> = image
+                    .raw
+                    .chunks_exact(2)
+                    .map(|p| u16::from_be_bytes([p[0], p[1]]))
+                    .collect();
+                match image.frame.color_type {
+                    png::ColorType::Grayscale => {
+                        jixel::encode_image_gray_16bit(&samples, w, h, &config)
+                    }
+                    png::ColorType::GrayscaleAlpha => {
+                        jixel::encode_image_gray_alpha_16bit(&samples, w, h, &config)
+                    }
+                    png::ColorType::Rgb => jixel::encode_image_16bit(&samples, w, h, &config),
+                    png::ColorType::Rgba => {
+                        jixel::encode_image_with_alpha_16bit(&samples, w, h, &config)
+                    }
+                    _ => unreachable!(),
+                }
+            } else {
+                match image.frame.color_type {
+                    png::ColorType::Grayscale => {
+                        jixel::encode_image_gray(&image.raw, w, h, &config)
+                    }
+                    png::ColorType::GrayscaleAlpha => {
+                        jixel::encode_image_gray_alpha(&image.raw, w, h, &config)
+                    }
+                    png::ColorType::Rgb => jixel::encode_image(&image.raw, w, h, &config),
+                    png::ColorType::Rgba => {
+                        jixel::encode_image_with_alpha(&image.raw, w, h, &config)
+                    }
+                    _ => unreachable!(),
+                }
+            }?;
+            let ns = start.elapsed().as_nanos().try_into()?;
+            let bytes = bytes.into_boxed_slice();
+            *size = bytes.len();
+            *data = Box::into_raw(bytes) as *mut u8;
+            Ok(ns)
+        })
     }
 }
 

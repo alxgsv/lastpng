@@ -90,6 +90,8 @@ class EncoderSelectionTests(unittest.TestCase):
         self.assertEqual(benchmark.select_encoders(['avif-aom:9', 'jxl:11']),
                          {'avif-aom': ('9',), 'jxl': ('11',)})
         self.assertEqual(benchmark.select_encoders(['fnbli']), {'fnbli': ('default',)})
+        self.assertEqual(benchmark.select_encoders(['jixel']),
+                         {'jixel': ('fast', 'medium')})
         self.assertEqual(benchmark.select_encoders(['zopflipng']), {'zopflipng': ('default',)})
         self.assertEqual(benchmark.select_encoders(['zopflipng:default']), {'zopflipng': ('default',)})
         self.assertEqual(benchmark.select_encoders(['zopflipng:5']), {'zopflipng': ('5',)})
@@ -100,6 +102,23 @@ class EncoderSelectionTests(unittest.TestCase):
             self.assertEqual(benchmark.select_encoders([encoder]), {encoder: tuple(map(str, range(1, 10)))})
             self.assertEqual(benchmark.select_encoders([encoder + ':0']), {encoder: ('0',)})
 
+    def test_all_selects_every_registered_preset_including_explicit_levels(self):
+        self.assertEqual(benchmark.select_encoders([':all']), benchmark.PRESETS)
+        self.assertEqual(benchmark.select_encoders(['jxl:1', ':all', 'jxl:2']),
+                         {'jxl': benchmark.PRESETS['jxl']})
+        for selectors in (['jxl', 'jixel', ':all'], [':all', 'jxl', 'jixel']):
+            self.assertEqual(benchmark.select_encoders(selectors),
+                             {encoder: benchmark.PRESETS[encoder] for encoder in ('jxl', 'jixel')})
+        for encoder, presets in benchmark.PRESETS.items():
+            with self.subTest(encoder=encoder):
+                self.assertEqual(benchmark.select_encoders([f'{encoder}:all']), {encoder: presets})
+        self.assertEqual(benchmark.select_encoders(['jxl:1', 'jxl:all', 'jxl:2']),
+                         {'jxl': benchmark.PRESETS['jxl']})
+        self.assertEqual(benchmark.select_encoders(['jxl:all,1']),
+                         {'jxl': benchmark.PRESETS['jxl']})
+        with self.assertRaises(ValueError):
+            benchmark.select_encoders(['jxl:all,invalid'])
+
     def test_presets_belong_to_each_encoder_and_repeated_selections_merge(self):
         self.assertEqual(benchmark.select_encoders(['lastpng:3,1', 'webp:5,6', 'lastpng:2']),
                          {'lastpng': ('1', '2', '3'), 'webp': ('5', '6')})
@@ -109,7 +128,8 @@ class EncoderSelectionTests(unittest.TestCase):
                          {'lastpng': benchmark.PRESETS['lastpng']})
 
     def test_invalid_selections_fail_before_loading_native_libraries(self):
-        for selection in ('unknown', 'lastpng:fastest', 'lastpng:', ':1', 'lastpng:1,,2', 'avif-aom:10'):
+        for selection in ('unknown', 'lastpng:fastest', 'lastpng:', ':1', ':', ':all,1', ':all,',
+                          'lastpng:1,,2', 'avif-aom:10'):
             with self.subTest(selection=selection), patch('sys.argv', ['benchmark.py', 'test.sqlite', '--encoder', selection]), \
                     patch('sys.stderr', new_callable=io.StringIO), patch.object(benchmark, 'load_rust') as load:
                 with self.assertRaises(SystemExit) as caught:
@@ -127,22 +147,69 @@ class EncoderSelectionTests(unittest.TestCase):
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_images_are_shuffled_but_every_series_uses_the_same_image_order(self):
+        paths = [f'{i}.png' for i in range(10)]
+        series = [('lastpng', '1'), ('lastpng', '2'), ('lastpng', '3'), ('jxl', '1'), ('jxl', '9')]
+        jobs = [(path, encoder, preset, 2) for path in paths for encoder, preset in series]
+        batches = benchmark.measurement_batches(jobs)
+        ordered = [job for batch in batches for job in batch]
+        image_order = list(dict.fromkeys(job[0] for job in ordered))
+        self.assertNotEqual(image_order, paths)
+        self.assertCountEqual(ordered, jobs)
+        self.assertEqual(batches, benchmark.measurement_batches(jobs))
+        for encoder, preset in series:
+            self.assertEqual([path for path, e, p, _ in ordered if (e, p) == (encoder, preset)], image_order)
+        for path in image_order:
+            indices = [i for i, job in enumerate(ordered) if job[0] == path]
+            self.assertEqual(indices, list(range(indices[0], indices[-1] + 1)))
+
+    def test_batches_preserve_pending_jobs_and_only_share_fast_encodes_of_one_image(self):
+        jobs = [('a.png', 'lastpng', '1', 2), ('a.png', 'lastpng', '2', 2),
+                ('a.png', 'rust-png', 'fast', 2), ('b.png', 'jxl', '9', 2),
+                ('b.png', 'lastpng', '3', 2)]
+        batches = benchmark.measurement_batches(jobs)
+        self.assertCountEqual([job for batch in batches for job in batch], jobs)
+        self.assertIn(jobs[:3], batches)
+        self.assertIn([jobs[3]], batches)
+        self.assertIn([jobs[4]], batches)
+        self.assertEqual(benchmark.measurement_batches([]), [])
+
     def test_startup_table_counts_only_selected_inputs_and_presets(self):
-        encoders = {'lastpng': ('1', '2'), 'webp': ('6',)}
+        encoders = {'lastpng': ('1', '2'), 'webp': ('6', '9')}
         complete = {('one.png', 'lastpng', '1'), ('two.png', 'lastpng', '1'),
                     ('outside.png', 'lastpng', '2'), ('one.png', 'webp', '6'),
                     ('one.png', 'webp', '7')}
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.executescript('''
+            CREATE TABLE benchmark_series(id,corpus,encoder,preset);
+            CREATE TABLE measurements(series_id,path,status);
+            INSERT INTO benchmark_series VALUES (1,'corpus','lastpng','1'),(2,'corpus','webp','6');
+            INSERT INTO measurements VALUES (1,'one.png','ok'),(1,'two.png','unsupported'),
+                (1,'outside.png','ok'),(2,'one.png','ok');
+        ''')
         with patch('sys.stdout', new_callable=io.StringIO) as output:
-            benchmark.print_startup_series(encoders, {'one.png', 'two.png'}, complete)
+            benchmark.print_startup_series(encoders, {'one.png', 'two.png'}, complete, db, 'corpus')
         self.assertEqual([line.split() for line in output.getvalue().splitlines()],
-                         [['Encoder:preset', 'Done/total'], ['lastpng:1', '2/2'],
-                          ['lastpng:2', '0/2'], ['webp:6', '1/2']])
+                         [['Encoder:preset', 'OK', 'Done', 'total', 'Default'], ['lastpng:1', '1', '2', '2', '+'],
+                          ['lastpng:2', '0', '0', '2', '+'], ['webp:6', '1', '1', '2', '+'], ['webp:9', '0', '0', '2']])
+        lines = output.getvalue().splitlines()
+        column_start = lines[0].index('OK Done total')
+        column_end = lines[0].index('Default') - 2
+        for line in lines[1:]:
+            self.assertEqual(line[column_end - 1], '2')
+            self.assertEqual(line[column_start:column_end],
+                             line[column_start:column_end].lstrip().rjust(column_end - column_start))
 
     def test_startup_table_shows_zero_for_new_or_overwritten_series(self):
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.executescript('''CREATE TABLE benchmark_series(id,corpus,encoder,preset);
+            CREATE TABLE measurements(series_id,path,status);''')
         with patch('sys.stdout', new_callable=io.StringIO) as output:
-            benchmark.print_startup_series({'lastpng': ('1',)}, {'one.png'}, set())
+            benchmark.print_startup_series({'lastpng': ('1',)}, {'one.png'}, set(), db, 'corpus')
         self.assertEqual([line.split() for line in output.getvalue().splitlines()],
-                         [['Encoder:preset', 'Done/total'], ['lastpng:1', '0/1']])
+                         [['Encoder:preset', 'OK', 'Done', 'total', 'Default'], ['lastpng:1', '0', '0', '1', '+']])
 
     def test_only_encodes_below_100_ms_are_repeated(self):
         for first, attempts in ((99_999_999, 2), (100_000_000, 1), (100_000_001, 1)):
@@ -330,12 +397,12 @@ class MigrationTests(unittest.TestCase):
             benchmark.list_series(db, Path('some database.sqlite'))
         text = output.getvalue()
         lines = text.splitlines()
-        self.assertEqual(next(line.split()[:6] for line in lines if line.startswith('lastpng:1')),
-                         ['lastpng:1', '4/4', '3', '1', '0', '0'])
-        self.assertEqual(next(line.split()[:8] for line in lines if line.startswith('lastpng:2')),
-                         ['lastpng:2', '2/4', '1', '1', '1', '1', '8', 'version'])
-        self.assertEqual(next(line.split()[:6] for line in lines if line.startswith('lastpng:3')),
-                         ['lastpng:3', '0/4', '0', '0', '0', '4'])
+        self.assertEqual(next(line.split()[:8] for line in lines if line.startswith('lastpng:1')),
+                         ['lastpng:1', '3', '4', '4', '3', '1', '0', '0'])
+        self.assertEqual(next(line.split()[:10] for line in lines if line.startswith('lastpng:2')),
+                         ['lastpng:2', '1', '2', '4', '1', '1', '1', '1', '8', 'version'])
+        self.assertEqual(next(line.split()[:8] for line in lines if line.startswith('lastpng:3')),
+                         ['lastpng:3', '0', '0', '4', '0', '0', '0', '4'])
         commands = [shlex.split(line) for line in lines if line.startswith('python ')]
         self.assertEqual(commands, [
             ['python', 'benchmark.py', 'some database.sqlite', '--encoder', 'lastpng:2',
@@ -358,9 +425,9 @@ class MigrationTests(unittest.TestCase):
             benchmark.list_series(db, Path('test.sqlite'))
         text = output.getvalue()
         self.assertIn('another | darwin/arch | cpu', text)
-        self.assertEqual([line.split()[:6] for line in text.splitlines() if line.startswith('lastpng:1')],
-                         [['lastpng:1', '1/1', '0', '1', '0', '0'],
-                          ['lastpng:1', '2/2', '2', '0', '0', '0']])
+        self.assertEqual([line.split()[:8] for line in text.splitlines() if line.startswith('lastpng:1')],
+                         [['lastpng:1', '0', '1', '1', '0', '1', '0', '0'],
+                          ['lastpng:1', '2', '2', '2', '2', '0', '0', '0']])
         self.assertIn('All series are complete.', text)
         self.assertNotIn('python ', text)
 
@@ -370,8 +437,8 @@ class MigrationTests(unittest.TestCase):
         before = list(db.iterdump())
         with patch('sys.stdout', new_callable=io.StringIO) as output:
             benchmark.list_series(db, Path('test.sqlite'))
-        self.assertEqual(next(line.split()[:6] for line in output.getvalue().splitlines()
-                              if line.startswith('lastpng:1')), ['lastpng:1', '1/2', '1', '0', '1', '0'])
+        self.assertEqual(next(line.split()[:8] for line in output.getvalue().splitlines()
+                              if line.startswith('lastpng:1')), ['lastpng:1', '1', '1', '2', '1', '0', '1', '0'])
         self.assertIn('--encoder lastpng:1 --workers 4', output.getvalue())
         self.assertNotIn('--repeats', output.getvalue())
         self.assertNotIn('--repeat-max-mb', output.getvalue())

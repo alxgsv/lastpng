@@ -12,6 +12,7 @@ crate-type = ["cdylib"]
 strip = "none"
 
 [dependencies]
+jixel = "=0.5.14"
 libdeflater = "=1.26.1"
 lastpng = { path = ".." }
 png = "=0.18.1"

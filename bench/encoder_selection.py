@@ -16,9 +16,10 @@ PRESETS = {
     "webp": tuple(map(str, range(10))),
     "avif-aom": tuple(map(str, range(10))),
     "jxl": tuple(map(str, range(1, 12))),
+    "jixel": ("fast", "medium", "medium-slow", "slow", "extra-slow"),
     "qoi": ("default",),
 }
-NON_PNG = ("imagezero", "fnbli", "webp", "avif-aom", "jxl", "qoi")
+NON_PNG = ("imagezero", "fnbli", "webp", "avif-aom", "jxl", "jixel", "qoi")
 DEFAULT_PRESETS = {
     **PRESETS,
     "zopflipng": ("default",),
@@ -28,9 +29,11 @@ DEFAULT_PRESETS = {
     "webp": PRESETS["webp"][:9],
     "avif-aom": ("7", "8", "9"),
     "jxl": PRESETS["jxl"][:7],
+    "jixel": ("fast", "medium"),
 }
 ENCODER_METAVAR = ("{" + ",".join(PRESETS) + "}[:PRESET,...]", "NAME[:PRESET,...]")
-PRESET_HELP = "\n".join(f"{encoder}:{','.join(presets)}" for encoder, presets in PRESETS.items())
+PRESET_HELP = "Use NAME:all for every listed preset; :all selects all encoders and presets.\n" + "\n".join(
+    f"{encoder}:{','.join(presets)}" for encoder, presets in PRESETS.items())
 
 
 class EncoderHelpFormatter(argparse.RawTextHelpFormatter):
@@ -53,13 +56,19 @@ class EncoderHelpFormatter(argparse.RawTextHelpFormatter):
         return super()._format_action_invocation(action)
 
 
-def parse_selectors(values):
+def parse_selectors(values, available_presets=PRESETS):
     selected = {}
+    all_presets = ':all' in values
+    values = [value for value in values if value != ':all']
+    if all_presets and not values:
+        values = list(available_presets)
     for value in values:
         encoder, separator, presets = value.partition(':')
         names = presets.split(',') if separator else None
         if not encoder or (names is not None and any(not name for name in names)):
             raise ValueError(f'invalid encoder selector: {value!r}; use encoder or encoder:preset,preset')
+        if (all_presets or names is not None and 'all' in names) and encoder in available_presets:
+            names = [name for name in names or [] if name != 'all'] + list(available_presets[encoder])
         if encoder not in selected:
             selected[encoder] = set(names) if names is not None else None
         elif names is None:

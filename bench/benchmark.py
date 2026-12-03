@@ -73,6 +73,8 @@ NATIVE_CDEF = """
     } ImageView;
     long long prepare_native_source(const char *, const char *, void **, ImageView *, char *, size_t);
     void free_native_source(void *);
+    long long encode_jixel(const char *, const void *, unsigned char **, size_t *, char *, size_t);
+    void free_png(unsigned char *, size_t);
     void *prepare_reference(const char *);
     void free_reference(void *);
     void reference_image(const void *, ImageView *);
@@ -106,6 +108,16 @@ class NativeAdapter:
         if result < 0:
             raise ValueError(ffi.string(error).decode(errors="replace"))
         prepared = ffi.gc(source_owner[0], self.rust.free_native_source)
+        if self.name == "jixel":
+            output = ffi.new("unsigned char **")
+            size = ffi.new("size_t *")
+            ns = self.rust.encode_jixel(preset.encode(), prepared, output, size, error, ffi.sizeof(error))
+            ffi.release(prepared)
+            if ns < 0:
+                raise ValueError(ffi.string(error).decode(errors="replace"))
+            length = size[0]
+            owned = ffi.gc(output[0], lambda data: self.rust.free_png(data, length))
+            return ns, ffi.buffer(owned, length)
         output = ffi.new("const unsigned char **")
         size = ffi.new("size_t *")
         owner = ffi.new("void **")
@@ -219,19 +231,21 @@ def list_series(db, database, external_corpus=None, manifest=None):
             WHERE {corpus}""", parameters).fetchone()
         environment = (series['corpus'], series['os'], series['arch'], series['cpu'])
         groups.setdefault(environment, []).append([
-            f"{series['encoder']}:{series['preset']}", f"{ok + unsupported}/{total}",
+            f"{series['encoder']}:{series['preset']}", f"{ok} {ok + unsupported} {total}",
             ok, unsupported, errors, missing, series['workers'], series['version'],
+            '+' if series['preset'] in DEFAULT_PRESETS.get(series['encoder'], ()) else '',
         ])
         if errors or missing:
             incomplete.append((environment, series))
     for (corpus, operating_system, arch, cpu), rows in groups.items():
         print(f"\n{corpus} | {operating_system}/{arch} | {cpu}")
-        table = [["Encoder:preset", "Done/total", "OK", "Unsupported", "Errors", "Missing",
-                  "Workers", "Version"],
+        table = [["Encoder:preset", "OK Done total", "OK", "Unsupported", "Errors", "Missing",
+                  "Workers", "Version", "Default"],
                  *[[str(value) if value is not None else "?" for value in row] for row in rows]]
         widths = [max(map(len, column)) for column in zip(*table)]
         for row in table:
-            print("  ".join(value.ljust(width) for value, width in zip(row, widths)).rstrip())
+            print("  ".join(value.rjust(width) if i == 1 else value.ljust(width)
+                            for i, (value, width) in enumerate(zip(row, widths))).rstrip())
     if not incomplete:
         print("\nAll series are complete.")
         return
@@ -251,15 +265,40 @@ def list_series(db, database, external_corpus=None, manifest=None):
                           '--workers', str(series['workers'])]))
 
 
-def print_startup_series(encoders, paths, complete_keys):
-    table = [["Encoder:preset", "Done/total"]]
+def measurement_batches(jobs):
+    paths = list(dict.fromkeys(job[0] for job in jobs))
+    random.Random(71).shuffle(paths)
+    path_order = {path: index for index, path in enumerate(paths)}
+    # Only short, read-only encodes share input buffers.
+    by_path = {}
+    batches = []
+    for job in jobs:
+        if ((job[1] == "lastpng" and job[2] in ("1", "2")) or
+                (job[1] == "rust-png" and job[2] in ("fastest", "fast"))):
+            by_path.setdefault(job[0], []).append(job)
+        else:
+            batches.append([job])
+    for group in by_path.values():
+        batches.extend(group[i:i+4] for i in range(0, len(group), 4))
+    batches.sort(key=lambda batch: path_order[batch[0][0]])
+    return batches
+
+
+def print_startup_series(encoders, paths, complete_keys, db, corpus):
+    table = [["Encoder:preset", "OK Done total", "Default"]]
     for encoder, presets in encoders.items():
         for preset in presets:
             done = sum((path, encoder, preset) in complete_keys for path in paths)
-            table.append([f"{encoder}:{preset}", f"{done}/{len(paths)}"])
+            ok = sum(path in paths for path, in db.execute('''SELECT m.path FROM measurements m
+                JOIN benchmark_series s ON s.id=m.series_id
+                WHERE s.corpus=? AND s.encoder=? AND s.preset=? AND m.status='ok' ''',
+                (corpus, encoder, preset)))
+            table.append([f"{encoder}:{preset}", f"{ok} {done} {len(paths)}",
+                          '+' if preset in DEFAULT_PRESETS.get(encoder, ()) else ''])
     widths = [max(map(len, column)) for column in zip(*table)]
     for row in table:
-        print("  ".join(value.ljust(width) for value, width in zip(row, widths)).rstrip(), flush=True)
+        print("  ".join(value.rjust(width) if i == 1 else value.ljust(width)
+                        for i, (value, width) in enumerate(zip(row, widths))).rstrip(), flush=True)
 
 
 def migrate_series(db):
@@ -536,7 +575,7 @@ def main():
         parser.error("image limits require a nonnegative pixel minimum and a positive byte limit")
     manifest = args.manifest if args.manifest is not None else CORPUS / "main.jsonl"
     rows = [json.loads(line) for line in manifest.read_text().splitlines()]
-    native = {e: ffi.dlopen(str(BIN / f"{e}.{LIB_EXT}"))
+    native = {e: ffi.dlopen(str(BIN / f"{'jxl' if e == 'jixel' else e}.{LIB_EXT}"))
               for e in encoders if e in ("png-zlib", "png-ng", "spng-miniz", "spng-ng", "zopflipng", *NON_PNG)}
     adapters = {e: NativeAdapter(ffi, rust, library, e) for e, library in native.items()}
     ffi.cdef("const char *encoder_version(const char *);")
@@ -547,7 +586,6 @@ def main():
                 long long prepare_png(const char *, void **, char *, size_t);
                 void free_source(void *);
                 long long encode_prepared_png(const char *, const char *, void *, unsigned char **, size_t *, char *, size_t);
-                void free_png(unsigned char *, size_t);
                 _Bool inflate_idat(const unsigned char *, size_t, unsigned char *, size_t);""")
     def inflate(idat, length):
         if len(worker.scratch) < length:
@@ -584,10 +622,10 @@ def main():
     environment = dict(corpus=args.corpus_id or "corpus-v1", os=platform.system().lower(), arch=platform.machine(), cpu=cpu,
                        workers=args.workers, repeats=2, repeat_max_mb=None,
                        rustc=subprocess.check_output(["rustc","-V"], text=True).strip())
-    profiles = [(e, ffi.string((native[e] if e in native else rust).encoder_version(e.encode())).decode(),
+    profiles = [(e, ffi.string((native[e] if e in native and e != 'jixel' else rust).encoder_version(e.encode())).decode(),
                  {"zopflipng": "png-memory-to-png", "imagezero": "pixels-to-iz", "fnbli": "pixels-to-fnbli",
                   "webp": "pixels-to-webp", "avif-aom": "pixels-to-avif",
-                  "jxl": "pixels-to-jxl", "qoi": "pixels-to-qoi"}.get(e, "pixels-to-png"))
+                  "jxl": "pixels-to-jxl", "jixel": "pixels-to-jxl", "qoi": "pixels-to-qoi"}.get(e, "pixels-to-png"))
                 for e in encoders]
     selected = [dict(environment, encoder=e, preset=p, version=v, boundary=b)
                 for e,v,b in profiles for p in encoders[e]]
@@ -632,9 +670,7 @@ def main():
                     complete += 1
                 else:
                     jobs.append((*key, 2))
-    print_startup_series(encoders, {r["path"] for r in selected_rows}, complete_keys)
-    rng = random.Random(71)
-    rng.shuffle(jobs)
+    print_startup_series(encoders, {r["path"] for r in selected_rows}, complete_keys, db, environment['corpus'])
     print(f"{len(jobs)} pending measurements", flush=True)
     stopped = 0
     def request_stop(signum, frame):
@@ -645,19 +681,7 @@ def main():
     errors = 0
     unsupported = 0
     written = 0
-    # Only short, read-only encodes share input buffers.
-    by_path = {}
-    batches = []
-    for job in jobs:
-        if ((job[1] == "lastpng" and job[2] in ("1", "2")) or
-                (job[1] == "rust-png" and job[2] in ("fastest", "fast"))):
-            by_path.setdefault(job[0], []).append(job)
-        else:
-            batches.append([job])
-    for group in by_path.values():
-        batches.extend(group[i:i+4] for i in range(0, len(group), 4))
-    rng.shuffle(batches)
-    pending = iter(batches)
+    pending = iter(measurement_batches(jobs))
     def run_batch(batch):
         first = batch[0]
         fast = (first[1] == "lastpng" and first[2] in ("1", "2")) or (first[1] == "rust-png" and first[2] in ("fastest", "fast"))

@@ -213,6 +213,7 @@ pub unsafe extern "C" fn encoder_version(encoder: *const c_char) -> *const c_cha
         b"rust-png" => concat!(env!("BENCH_PNG_VERSION"), "\0").as_ptr().cast(),
         b"oxipng" => concat!(env!("BENCH_OXIPNG_VERSION"), "\0").as_ptr().cast(),
         b"lastpng" => concat!(env!("BENCH_LASTPNG_VERSION"), "\0").as_ptr().cast(),
+        b"jixel" => concat!(env!("BENCH_JIXEL_VERSION"), "\0").as_ptr().cast(),
         _ => std::ptr::null(),
     }
 }

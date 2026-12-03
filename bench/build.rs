@@ -8,6 +8,7 @@ fn main() {
         ("png", "BENCH_PNG_VERSION"),
         ("oxipng", "BENCH_OXIPNG_VERSION"),
         ("lastpng", "BENCH_LASTPNG_VERSION"),
+        ("jixel", "BENCH_JIXEL_VERSION"),
     ] {
         let name = format!("name = \"{package}\"");
         let entries: Vec<_> = lock

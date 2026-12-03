@@ -1,4 +1,5 @@
 from pathlib import Path
+import io
 import sqlite3
 import tempfile
 import unittest
@@ -254,11 +255,13 @@ class PlotTests(unittest.TestCase):
                 self.assertLessEqual(own_distance, sum((a - b) ** 2 for a, b in zip(center, other)) + 1e-6)
 
     def test_selectors_default_to_all_and_merge_explicit_presets(self):
+        self.assertEqual(plot.parse_selectors([':all']),
+                         {encoder: set(presets) for encoder, presets in plot.PRESETS.items()})
         self.assertEqual(plot.parse_selectors(['lastpng:1,2', 'lastpng:3', 'rust-png']),
                          {'lastpng': {'1', '2', '3'}, 'rust-png': None})
         self.assertEqual(plot.parse_selectors(['lastpng:1', 'lastpng', 'lastpng:2']),
                          {'lastpng': None})
-        for selector in ('lastpng:', ':1', 'lastpng:1,,2'):
+        for selector in ('lastpng:', ':1', ':', ':all,1', ':all,', 'lastpng:1,,2'):
             with self.subTest(selector=selector), self.assertRaises(ValueError):
                 plot.parse_selectors([selector])
 
@@ -292,6 +295,9 @@ class PlotTests(unittest.TestCase):
             for encoder, presets in defaults.items():
                 comparison = plot.load_comparison(database, [encoder])
                 self.assertEqual({p.preset for p in comparison.points}, set(presets))
+                comparison = plot.load_comparison(database, [f'{encoder}:all'])
+                self.assertEqual({p.preset for p in comparison.points}, set(plot.PRESETS[encoder]))
+                self.assertEqual(comparison.images, 1)
             comparison = plot.load_comparison(database, ['spng-miniz:0', 'spng-ng:0', 'avif-aom:0,6,9',
                                                          'jxl:8,9,10,11', 'oxipng:3,4,5,6', 'webp:9', 'zopflipng:5'])
             self.assertEqual({(p.encoder, p.preset) for p in comparison.points},
@@ -300,6 +306,33 @@ class PlotTests(unittest.TestCase):
                               ('oxipng', '3'), ('oxipng', '4'), ('oxipng', '5'), ('oxipng', '6'),
                               ('webp', '9'), ('zopflipng', '5')})
             self.assertEqual(comparison.images, 1)
+
+    def test_all_uses_saved_presets_and_only_named_encoders_when_provided(self):
+        saved = [('jxl', '1'), ('jxl', '9'), ('jxl', 'retired-1'),
+                 ('jixel', 'fast'), ('avif-aom', '10')]
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / 'all.sqlite'
+            with sqlite3.connect(database) as db:
+                db.executescript('''
+                    CREATE TABLE benchmark_series(id INTEGER PRIMARY KEY, corpus,os,arch,cpu,encoder,preset);
+                    CREATE TABLE measurements(path,series_id,status,encode_ns,png_bytes);
+                ''')
+                for encoder, preset in saved:
+                    series_id = db.execute('INSERT INTO benchmark_series VALUES (NULL,?,?,?,?,?,?)',
+                                           ('corpus', 'linux', 'amd64', 'CPU', encoder, preset)).lastrowid
+                    db.execute("INSERT INTO measurements VALUES ('shared',?,'ok',100,100)", (series_id,))
+            for selectors in (['jxl:all'], ['jxl', ':all'], [':all', 'jxl']):
+                comparison = plot.load_comparison(database, selectors)
+                self.assertEqual({(p.encoder, p.preset) for p in comparison.points},
+                                 {('jxl', '1'), ('jxl', '9'), ('jxl', 'retired-1')})
+            comparison = plot.load_comparison(database, ['jxl', 'jixel', ':all'])
+            self.assertEqual({(p.encoder, p.preset) for p in comparison.points},
+                             {('jxl', '1'), ('jxl', '9'), ('jxl', 'retired-1'), ('jixel', 'fast')})
+            comparison = plot.load_comparison(database, [':all'])
+            self.assertEqual({(p.encoder, p.preset) for p in comparison.points},
+                             set(saved))
+            with self.assertRaisesRegex(ValueError, 'unknown presets for jxl: 11'):
+                plot.load_comparison(database, ['jxl:11'])
 
     def test_size_axis_starts_at_zero_only_within_33_percent_of_its_height(self):
         self.assertEqual(plot.size_limits([30, 100]), (0, 105.6))
@@ -310,7 +343,7 @@ class PlotTests(unittest.TestCase):
         self.assertGreater(upper, 100)
         self.assertGreater(plot.size_limits([100])[0], 0)
 
-    def test_intersection_uses_every_selected_preset_and_ignores_retired(self):
+    def test_intersection_uses_every_selected_default_preset(self):
         with tempfile.TemporaryDirectory() as directory:
             database = Path(directory) / 'results.sqlite'
             with sqlite3.connect(database) as db:
@@ -346,6 +379,45 @@ class PlotTests(unittest.TestCase):
                 db.execute("UPDATE benchmark_series SET cpu='different CPU' WHERE id=3")
             with self.assertRaisesRegex(ValueError, 'different corpora, platforms or CPUs'):
                 plot.load_comparison(database, ['lastpng', 'other'])
+
+    def test_cli_reports_completion_for_selected_series_against_the_saved_corpus(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / 'results.sqlite'
+            output_path = Path(directory) / 'plot.png'
+            with sqlite3.connect(database) as db:
+                db.executescript('''
+                    CREATE TABLE benchmark_series(id INTEGER, corpus,os,arch,cpu,encoder,preset);
+                    CREATE TABLE measurements(path,series_id,status,encode_ns,png_bytes);
+                    CREATE TABLE images(corpus,path);
+                    INSERT INTO benchmark_series VALUES
+                        (1,'corpus','linux','amd64','CPU','jxl','1'),
+                        (2,'corpus','linux','amd64','CPU','jxl','9'),
+                        (3,'corpus','linux','amd64','CPU','webp','0');
+                    INSERT INTO images VALUES ('corpus','a'),('corpus','b'),('corpus','c'),
+                        ('corpus','d'),('other-corpus','extra');
+                    INSERT INTO measurements VALUES
+                        ('a',1,'ok',100,100),('b',1,'unsupported',NULL,NULL),('c',1,'error',NULL,NULL),
+                        ('a',2,'ok',100,100),('b',2,'ok',100,100),('c',2,'unsupported',NULL,NULL),
+                        ('d',2,'ok',100,100);
+                ''')
+            before = database.read_bytes()
+            with patch('sys.argv', ['plot.py', str(database), '--encoder', 'jxl', ':all',
+                                    '-o', str(output_path)]), \
+                    patch('sys.stdout', new_callable=io.StringIO) as output, patch.object(plot, 'render'):
+                plot.main()
+            lines = output.getvalue().splitlines()
+            self.assertEqual([line.split() for line in lines[:3]],
+                             [['Encoder:preset', 'OK', 'Done', 'total', 'Default'],
+                              ['jxl:1', '1', '2', '4', '+'], ['jxl:9', '3', '4', '4']])
+            column_start = lines[0].index('OK Done total')
+            column_end = lines[0].index('Default') - 2
+            for line in lines[1:3]:
+                self.assertEqual(line[column_end - 1], '4')
+                self.assertEqual(line[column_start:column_end],
+                                 line[column_start:column_end].lstrip().rjust(column_end - column_start))
+            self.assertNotIn('webp:0', output.getvalue())
+            self.assertIn('1 shared images, 2 presets', output.getvalue())
+            self.assertEqual(database.read_bytes(), before)
 
 
 if __name__ == '__main__':
