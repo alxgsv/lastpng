@@ -29,8 +29,8 @@ LINUX = platform.system() == "Linux"
 LIB_EXT = "so" if LINUX else "dylib"
 
 SERIES_KEY = ("corpus", "os", "arch", "encoder", "preset")
-SERIES_SETTINGS = ("cpu", "workers", "repeats", "repeat_max_mb", "version", "boundary")
-SERIES_COLUMNS = (*SERIES_KEY, *SERIES_SETTINGS, "rustc")
+SERIES_SETTINGS = ("cpu", "workers", "version", "boundary")
+SERIES_COLUMNS = (*SERIES_KEY, "cpu", "workers", "repeats", "repeat_max_mb", "version", "boundary", "rustc")
 SERIES_SCHEMA = """CREATE TABLE benchmark_series(
     id INTEGER PRIMARY KEY, corpus TEXT NOT NULL, os TEXT NOT NULL, arch TEXT NOT NULL,
     encoder TEXT NOT NULL, preset TEXT NOT NULL, cpu TEXT, workers INTEGER, repeats INTEGER,
@@ -185,7 +185,7 @@ def check_series(saved, selected):
                                     f"    version: saved {previous!r}, loaded {row[field]!r}")
                     continue
                 differences.append(f"{field}: saved {previous!r}, requested {row[field]!r}")
-                if field in ("workers", "repeats", "repeat_max_mb") and previous is not None:
+                if field == "workers" and previous is not None:
                     flags.append(f"--{field.replace('_', '-')} {previous}")
         if differences:
             remedy = f"resume with {' '.join(flags)} if the other conditions match or use --overwrite" if flags else "use --overwrite"
@@ -220,15 +220,14 @@ def list_series(db, database, external_corpus=None, manifest=None):
         environment = (series['corpus'], series['os'], series['arch'], series['cpu'])
         groups.setdefault(environment, []).append([
             f"{series['encoder']}:{series['preset']}", f"{ok + unsupported}/{total}",
-            ok, unsupported, errors, missing, series['workers'], series['repeats'],
-            series['repeat_max_mb'], series['version'],
+            ok, unsupported, errors, missing, series['workers'], series['version'],
         ])
         if errors or missing:
             incomplete.append((environment, series))
     for (corpus, operating_system, arch, cpu), rows in groups.items():
         print(f"\n{corpus} | {operating_system}/{arch} | {cpu}")
         table = [["Encoder:preset", "Done/total", "OK", "Unsupported", "Errors", "Missing",
-                  "Workers", "Repeats", "Repeat max MB", "Version"],
+                  "Workers", "Version"],
                  *[[str(value) if value is not None else "?" for value in row] for row in rows]]
         widths = [max(map(len, column)) for column in zip(*table)]
         for row in table:
@@ -243,14 +242,24 @@ def list_series(db, database, external_corpus=None, manifest=None):
         if series['preset'] not in PRESETS.get(series['encoder'], ()):
             print(f"# {selector}: unavailable in the current benchmark; cannot generate a resume command.")
             continue
-        if any(series[field] is None for field in ('workers', 'repeats', 'repeat_max_mb')):
+        if series['workers'] is None:
             print(f"# {selector}: saved timing settings are unknown; cannot generate a resume command.")
             continue
         corpus_args = ['--corpus', str(external_corpus), '--corpus-id', series['corpus']] if external_corpus is not None else []
         corpus_args += ['--manifest', str(manifest)] if manifest is not None else []
         print(shlex.join(['python', sys.argv[0], str(database), *corpus_args, '--encoder', selector,
-                          '--workers', str(series['workers']), '--repeats', str(series['repeats']),
-                          '--repeat-max-mb', str(series['repeat_max_mb'])]))
+                          '--workers', str(series['workers'])]))
+
+
+def print_startup_series(encoders, paths, complete_keys):
+    table = [["Encoder:preset", "Done/total"]]
+    for encoder, presets in encoders.items():
+        for preset in presets:
+            done = sum((path, encoder, preset) in complete_keys for path in paths)
+            table.append([f"{encoder}:{preset}", f"{done}/{len(paths)}"])
+    widths = [max(map(len, column)) for column in zip(*table)]
+    for row in table:
+        print("  ".join(value.ljust(width) for value, width in zip(row, widths)).rstrip(), flush=True)
 
 
 def migrate_series(db):
@@ -397,9 +406,10 @@ def run_one(job, verify_output, encode_image, stopped):
     source = os.fsencode(CORPUS / path)
     best = None
     error = None
-    for _ in range(attempts):
+    for attempt in range(1, attempts + 1):
         if stopped():
             return None
+        encode_ns = None
         try:
             encode_ns, data = encode_image(encoder, preset, source)
             if verify_output(encoder, source, data) < 0:
@@ -410,9 +420,11 @@ def run_one(job, verify_output, encode_image, stopped):
             return (*job[:3], 0, "unsupported", str(exc), *([None] * 7))
         except (ValueError, OSError, zlib.error, struct.error) as exc:
             error = str(exc)
+        if encode_ns is None or encode_ns >= 100_000_000:
+            break
     if best is not None:
-        return (*job, "ok", None, *best)
-    return (*job, "error", error, *([None] * 7))
+        return (*job[:3], attempt, "ok", None, *best)
+    return (*job[:3], attempt, "error", error, *([None] * 7))
 
 
 def record_linkage(db, ffi, encoders):
@@ -473,8 +485,6 @@ def main():
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--warmup", type=float, default=1, metavar="SECONDS",
                         help="warm up all workers before measuring (default: 1 second)")
-    parser.add_argument("--repeats", type=int, default=2, help="attempts per input within the pixel-data limit (default: 2)")
-    parser.add_argument("--repeat-max-mb", type=int, default=2, help="repeat inputs up to this many decimal MB of packed pixels (default: 2)")
     parser.add_argument("--min-pixels", type=int, default=0, help="minimum width times height (inclusive)")
     parser.add_argument("--raw-bytes-below", type=int, help="only measure inputs with fewer packed pixel bytes")
     parser.add_argument("--encoder", nargs="+", action="extend",
@@ -522,14 +532,8 @@ def main():
                     raise ValueError("cannot decode reference PNG")
             return rust.verify_reference(worker.reference, ffi.from_buffer(data), len(data))
         return rust.verify_png_bytes(source, ffi.from_buffer(data), len(data))
-    if args.repeats < 1:
-        parser.error("use a positive repeat count")
-    default_repeats = args.repeats
     if args.min_pixels < 0 or (args.raw_bytes_below is not None and args.raw_bytes_below <= 0):
         parser.error("image limits require a nonnegative pixel minimum and a positive byte limit")
-    if args.repeat_max_mb < 0:
-        parser.error("--repeat-max-mb must be nonnegative")
-    repeat_max_mb = args.repeat_max_mb
     manifest = args.manifest if args.manifest is not None else CORPUS / "main.jsonl"
     rows = [json.loads(line) for line in manifest.read_text().splitlines()]
     native = {e: ffi.dlopen(str(BIN / f"{e}.{LIB_EXT}"))
@@ -578,7 +582,7 @@ def main():
     else:
         cpu = subprocess.check_output(["sysctl","-n","machdep.cpu.brand_string"], text=True).strip()
     environment = dict(corpus=args.corpus_id or "corpus-v1", os=platform.system().lower(), arch=platform.machine(), cpu=cpu,
-                       workers=args.workers, repeats=default_repeats, repeat_max_mb=repeat_max_mb,
+                       workers=args.workers, repeats=2, repeat_max_mb=None,
                        rustc=subprocess.check_output(["rustc","-V"], text=True).strip())
     profiles = [(e, ffi.string((native[e] if e in native else rust).encoder_version(e.encode())).decode(),
                  {"zopflipng": "png-memory-to-png", "imagezero": "pixels-to-iz", "fnbli": "pixels-to-fnbli",
@@ -621,15 +625,14 @@ def main():
     complete = 0
     jobs = []
     for row in selected_rows:
-        allow_repeats = repeat_max_mb is None or pixel_bytes(row) <= repeat_max_mb * 1_000_000
         for encoder, presets in encoders.items():
             for preset in presets:
                 key = (row["path"], encoder, preset)
-                attempts = default_repeats if allow_repeats else 1
                 if key in complete_keys:
                     complete += 1
                 else:
-                    jobs.append((*key, attempts))
+                    jobs.append((*key, 2))
+    print_startup_series(encoders, {r["path"] for r in selected_rows}, complete_keys)
     rng = random.Random(71)
     rng.shuffle(jobs)
     print(f"{len(jobs)} pending measurements", flush=True)

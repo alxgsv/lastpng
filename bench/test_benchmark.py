@@ -12,6 +12,18 @@ from zlib_ng import zlib_ng
 
 
 class EncoderSelectionTests(unittest.TestCase):
+    def test_repeat_options_are_rejected_before_loading_native_libraries(self):
+        for option in ('--repeats', '--repeat-max-mb'):
+            with self.subTest(option=option), \
+                    patch('sys.argv', ['benchmark.py', '/tmp/unused.sqlite', option, '2']), \
+                    patch('sys.stderr', new_callable=io.StringIO) as stderr, \
+                    patch.object(benchmark, 'FFI') as ffi:
+                with self.assertRaises(SystemExit) as caught:
+                    benchmark.main()
+                self.assertEqual(caught.exception.code, 2)
+                self.assertIn(f'unrecognized arguments: {option} 2', stderr.getvalue())
+                ffi.assert_not_called()
+
     def test_nonpositive_workers_fail_before_loading_native_libraries(self):
         for value in ('0', '-1'):
             with self.subTest(value=value), \
@@ -115,6 +127,36 @@ class EncoderSelectionTests(unittest.TestCase):
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_startup_table_counts_only_selected_inputs_and_presets(self):
+        encoders = {'lastpng': ('1', '2'), 'webp': ('6',)}
+        complete = {('one.png', 'lastpng', '1'), ('two.png', 'lastpng', '1'),
+                    ('outside.png', 'lastpng', '2'), ('one.png', 'webp', '6'),
+                    ('one.png', 'webp', '7')}
+        with patch('sys.stdout', new_callable=io.StringIO) as output:
+            benchmark.print_startup_series(encoders, {'one.png', 'two.png'}, complete)
+        self.assertEqual([line.split() for line in output.getvalue().splitlines()],
+                         [['Encoder:preset', 'Done/total'], ['lastpng:1', '2/2'],
+                          ['lastpng:2', '0/2'], ['webp:6', '1/2']])
+
+    def test_startup_table_shows_zero_for_new_or_overwritten_series(self):
+        with patch('sys.stdout', new_callable=io.StringIO) as output:
+            benchmark.print_startup_series({'lastpng': ('1',)}, {'one.png'}, set())
+        self.assertEqual([line.split() for line in output.getvalue().splitlines()],
+                         [['Encoder:preset', 'Done/total'], ['lastpng:1', '0/1']])
+
+    def test_only_encodes_below_100_ms_are_repeated(self):
+        for first, attempts in ((99_999_999, 2), (100_000_000, 1), (100_000_001, 1)):
+            with self.subTest(first=first):
+                calls = []
+                def encode(*args):
+                    calls.append(args)
+                    return (first, b'first') if len(calls) == 1 else (10, b'second')
+                result = benchmark.run_one(('file.png', 'lastpng', '1', 2),
+                                           lambda *args: 0, encode, lambda: False)
+                self.assertEqual(len(calls), attempts)
+                self.assertEqual(result[3], attempts)
+                self.assertEqual(result[6:], (10, b'second') if attempts == 2 else (first, b'first'))
+
     def run_measurement(self, outcomes, stopped=lambda: False):
         outcomes = iter(outcomes)
         calls = 0
@@ -127,22 +169,24 @@ class MeasurementTests(unittest.TestCase):
                 raise value
             return value, bytes([value, calls])
 
-        return benchmark.run_one(("file.png", "lastpng", "1", 3),
+        return benchmark.run_one(("file.png", "lastpng", "1", 2),
                                  lambda encoder, source, data: 7, encode, stopped)
 
-    def test_fastest_success_counts_failed_attempts(self):
-        result = self.run_measurement([20, ValueError("failed"), 10])
-        self.assertEqual(result[:7], ("file.png", "lastpng", "1", 3, "ok", None, 10))
-        self.assertEqual(result[7], bytes([10, 3]))
+    def test_fastest_success_supplies_time_and_output(self):
+        result = self.run_measurement([20, 10])
+        self.assertEqual(result[:7], ("file.png", "lastpng", "1", 2, "ok", None, 10))
+        self.assertEqual(result[7], bytes([10, 2]))
 
     def test_later_failure_preserves_success_and_equal_times_keep_first(self):
-        result = self.run_measurement([10, 10, ValueError("failed")])
-        self.assertEqual(result[3:7], (3, "ok", None, 10))
-        self.assertEqual(result[7], bytes([10, 1]))
+        for second in (10, ValueError("failed")):
+            with self.subTest(second=second):
+                result = self.run_measurement([10, second])
+                self.assertEqual(result[3:7], (2, "ok", None, 10))
+                self.assertEqual(result[7], bytes([10, 1]))
 
-    def test_all_failures_produce_one_failed_measurement(self):
-        result = self.run_measurement([ValueError("one"), ValueError("two"), ValueError("three")])
-        self.assertEqual(result[3:6], (3, "error", "three"))
+    def test_encoding_failure_without_a_timing_is_not_repeated(self):
+        result = self.run_measurement([ValueError("one")])
+        self.assertEqual(result[3:6], (1, "error", "one"))
         self.assertEqual(result[6:], (None,) * 7)
 
     def test_interruption_discards_partial_measurement(self):
@@ -288,16 +332,16 @@ class MigrationTests(unittest.TestCase):
         lines = text.splitlines()
         self.assertEqual(next(line.split()[:6] for line in lines if line.startswith('lastpng:1')),
                          ['lastpng:1', '4/4', '3', '1', '0', '0'])
-        self.assertEqual(next(line.split()[:9] for line in lines if line.startswith('lastpng:2')),
-                         ['lastpng:2', '2/4', '1', '1', '1', '1', '8', '1', '2'])
+        self.assertEqual(next(line.split()[:8] for line in lines if line.startswith('lastpng:2')),
+                         ['lastpng:2', '2/4', '1', '1', '1', '1', '8', 'version'])
         self.assertEqual(next(line.split()[:6] for line in lines if line.startswith('lastpng:3')),
                          ['lastpng:3', '0/4', '0', '0', '0', '4'])
         commands = [shlex.split(line) for line in lines if line.startswith('python ')]
         self.assertEqual(commands, [
             ['python', 'benchmark.py', 'some database.sqlite', '--encoder', 'lastpng:2',
-             '--workers', '8', '--repeats', '1', '--repeat-max-mb', '2'],
+             '--workers', '8'],
             ['python', 'benchmark.py', 'some database.sqlite', '--encoder', 'lastpng:3',
-             '--workers', '4', '--repeats', '2', '--repeat-max-mb', '2'],
+             '--workers', '4'],
         ])
         self.assertIn('corpus | darwin/arch | cpu', text)
         self.assertEqual(before, list(db.iterdump()))
@@ -328,7 +372,9 @@ class MigrationTests(unittest.TestCase):
             benchmark.list_series(db, Path('test.sqlite'))
         self.assertEqual(next(line.split()[:6] for line in output.getvalue().splitlines()
                               if line.startswith('lastpng:1')), ['lastpng:1', '1/2', '1', '0', '1', '0'])
-        self.assertIn('--encoder lastpng:1 --workers 4 --repeats 2 --repeat-max-mb 2', output.getvalue())
+        self.assertIn('--encoder lastpng:1 --workers 4', output.getvalue())
+        self.assertNotIn('--repeats', output.getvalue())
+        self.assertNotIn('--repeat-max-mb', output.getvalue())
         self.assertEqual(before, list(db.iterdump()))
 
     def test_list_cli_is_read_only_and_does_not_load_codecs_or_corpus(self):
@@ -393,7 +439,7 @@ class MigrationTests(unittest.TestCase):
         with self.assertRaises(ValueError) as caught:
             benchmark.migrate_series(db)
         message = str(caught.exception)
-        for text in ("'lastpng', '1'", "'lastpng', '2'", "workers=", "repeats="):
+        for text in ("'lastpng', '1'", "'lastpng', '2'", "workers="):
             self.assertIn(text, message)
         self.assertEqual(before, list(db.iterdump()))
 
@@ -496,8 +542,8 @@ class MigrationTests(unittest.TestCase):
         original = next(iter(benchmark.read_series(db).values()))
         benchmark.prepare_series(db, [dict(original, preset='2')], False)
         with self.assertRaises(ValueError) as caught:
-            benchmark.prepare_series(db, [dict(original, workers=8), dict(original, preset='2', repeats=1)], False)
-        for text in ("'lastpng', '1'", "'lastpng', '2'", '--workers 4', '--repeats 2', '--overwrite'):
+            benchmark.prepare_series(db, [dict(original, workers=8), dict(original, preset='2', workers=8)], False)
+        for text in ("'lastpng', '1'", "'lastpng', '2'", '--workers 4', '--overwrite'):
             self.assertIn(text, str(caught.exception))
         self.assertEqual(str(caught.exception),
                          "incompatible benchmark series:\n"
@@ -505,8 +551,15 @@ class MigrationTests(unittest.TestCase):
                          "    workers: saved 4, requested 8\n"
                          "    resume with --workers 4 if the other conditions match or use --overwrite\n\n"
                          "Series: ('corpus', 'darwin', 'arch', 'lastpng', '2'):\n"
-                         "    repeats: saved 2, requested 1\n"
-                         "    resume with --repeats 2 if the other conditions match or use --overwrite")
+                         "    workers: saved 4, requested 8\n"
+                         "    resume with --workers 4 if the other conditions match or use --overwrite")
+
+    def test_resume_ignores_saved_repeat_settings(self):
+        db = self.series_database()
+        benchmark.migrate_series(db)
+        saved = benchmark.read_series(db)
+        original = next(iter(saved.values()))
+        self.assertEqual(benchmark.check_series(saved, [dict(original, repeats=1, repeat_max_mb=None)]), [])
 
     def test_series_migration_stores_platform_without_os_version(self):
         for old, expected in [('27.2.1', 'darwin'), ('Linux 7.0.14-linuxkit', 'linux')]:

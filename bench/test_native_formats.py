@@ -174,7 +174,20 @@ class NativeFormatTests(unittest.TestCase):
                     self.assertLess(codec.verify(reference, data), 0)
 
     def test_avif_native_grayscale_and_rgb(self):
-        self.check_encoder('avif-aom', ('6',))
+        self.check_encoder('avif-aom', tuple(map(str, range(10))))
+
+    def test_avif_concurrent_lossless_encodes_preserve_every_alpha_value(self):
+        library = self.ffi.dlopen(str(benchmark.BIN / f'avif-aom.{benchmark.LIB_EXT}'))
+        codec = benchmark.NativeAdapter(self.ffi, self.rust, library, 'avif-aom')
+        pixels = bytes(channel for alpha in range(256) for channel in (alpha, 255 - alpha, alpha ^ 85, alpha))
+        source = self.png(6, 8, pixels, width=256)
+
+        def encode(index):
+            _, data = codec.encode(str(7 + index % 2), source)
+            self.assertEqual(codec.verify(source, data), 0)
+
+        with ThreadPoolExecutor(max_workers=14) as pool:
+            list(pool.map(encode, range(28)))
 
     def test_native_png_adapters_preserve_packed_rows_palette_keys_and_16bit(self):
         self.ffi.cdef('long long verify_png_bytes(const char*,const unsigned char*,size_t);')

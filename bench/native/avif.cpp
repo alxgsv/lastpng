@@ -1,96 +1,114 @@
 #include "image.hpp"
-#include <avif/avif.h>
+#include <libheif/heif.h>
 #include <memory>
+#include <stdexcept>
 #include <string>
+
+static void check_heif(heif_error error) {
+    if (error.code != heif_error_Ok) throw std::runtime_error(error.message);
+}
 
 extern "C" const char* encoder_version(const char*) {
     static const std::string version = [] {
-        char codecs[256];
-        avifCodecVersions(codecs);
-        return std::string(avifVersion()) + " " + codecs;
+        const heif_encoder_descriptor* descriptor = nullptr;
+        int count = heif_get_encoder_descriptors(heif_compression_AV1, "aom", &descriptor, 1);
+        return std::string("libheif ") + heif_get_version() + " " +
+            (count ? heif_encoder_descriptor_get_name(descriptor) : "AOM unavailable") + " RGB/GBR";
     }();
     return version.c_str();
 }
 
-extern "C" long long encode_native(const char* preset, const ImageView* image_source,
+extern "C" long long encode_native(const char* preset, const ImageView* source,
     const unsigned char** data, size_t* size, void** owner) try {
-    const auto& source = *image_source;
-    if (source.width > 65536 || source.height > 65536) return -2;
-    const bool gray = source.color == Gray || source.color == GrayAlpha;
-    const bool alpha = source.color == GrayAlpha || source.color == RGBA;
-    int speed;
-    if (std::strcmp(preset, "10") == 0) speed = 10;
-    else if (preset[0] >= '0' && preset[0] <= '9' && !preset[1]) speed = preset[0] - '0';
-    else return -1;
+    const auto& im = *source;
+    if (im.width > 65536 || im.height > 65536) return -2;
+    if (preset[0] < '0' || preset[0] > '9' || preset[1]) return -1;
     auto start = Clock::now();
-    std::unique_ptr<avifImage, decltype(&avifImageDestroy)> image(
-        avifImageCreate(source.width, source.height, gray ? 8 : 10,
-            gray ? AVIF_PIXEL_FORMAT_YUV400 : AVIF_PIXEL_FORMAT_YUV444), avifImageDestroy);
-    std::unique_ptr<avifEncoder, decltype(&avifEncoderDestroy)> encoder(avifEncoderCreate(), avifEncoderDestroy);
-    if (!image || !encoder) return -1;
-    image->yuvRange = AVIF_RANGE_FULL;
-    image->matrixCoefficients = gray ? AVIF_MATRIX_COEFFICIENTS_BT601 : AVIF_MATRIX_COEFFICIENTS_YCGCO_RE;
+    const bool gray = im.color == Gray || im.color == GrayAlpha;
+    const bool alpha = im.color == GrayAlpha || im.color == RGBA;
+    auto context = std::unique_ptr<heif_context, decltype(&heif_context_free)>(heif_context_alloc(), heif_context_free);
+    heif_encoder* raw_encoder = nullptr;
+    check_heif(heif_context_get_encoder_for_format(context.get(), heif_compression_AV1, &raw_encoder));
+    auto encoder = std::unique_ptr<heif_encoder, decltype(&heif_encoder_release)>(raw_encoder, heif_encoder_release);
+    check_heif(heif_encoder_set_lossless(encoder.get(), 1));
+    check_heif(heif_encoder_set_parameter_integer(encoder.get(), "speed", std::stoi(preset)));
+    check_heif(heif_encoder_set_parameter_integer(encoder.get(), "threads", 1));
+    check_heif(heif_encoder_set_parameter_string(encoder.get(), "chroma", "444"));
+    heif_image* raw_image = nullptr;
+    check_heif(heif_image_create(im.width, im.height, gray ? heif_colorspace_monochrome : heif_colorspace_RGB,
+        gray ? heif_chroma_monochrome : alpha ? heif_chroma_interleaved_RGBA : heif_chroma_interleaved_RGB, &raw_image));
+    auto image = std::unique_ptr<heif_image, decltype(&heif_image_release)>(raw_image, heif_image_release);
+    const auto channel = gray ? heif_channel_Y : heif_channel_interleaved;
+    check_heif(heif_image_add_plane(image.get(), channel, im.width, im.height, 8));
+    int stride;
+    auto* plane = heif_image_get_plane(image.get(), channel, &stride);
+    size_t source_stride = im.pixels.size / im.height;
     if (gray) {
-        if (avifImageAllocatePlanes(image.get(), alpha ? AVIF_PLANES_ALL : AVIF_PLANES_YUV) != AVIF_RESULT_OK)
-            return -1;
-        for (unsigned y = 0; y < source.height; ++y) {
-            const auto* row = source.pixels.data + y * (source.pixels.size / source.height);
-            auto* luma = image->yuvPlanes[AVIF_CHAN_Y] + y * image->yuvRowBytes[AVIF_CHAN_Y];
-            for (unsigned x = 0; x < source.width; ++x) {
-                luma[x] = row[x * (alpha ? 2 : 1)];
-                if (alpha) image->alphaPlane[y * image->alphaRowBytes + x] = row[x * 2 + 1];
-            }
+        for (unsigned y = 0; y < im.height; ++y)
+            for (unsigned x = 0; x < im.width; ++x)
+                plane[size_t(y) * stride + x] = im.pixels.data[y * source_stride + x * (alpha ? 2 : 1)];
+        if (alpha) {
+            check_heif(heif_image_add_plane(image.get(), heif_channel_Alpha, im.width, im.height, 8));
+            plane = heif_image_get_plane(image.get(), heif_channel_Alpha, &stride);
+            for (unsigned y = 0; y < im.height; ++y)
+                for (unsigned x = 0; x < im.width; ++x)
+                    plane[size_t(y) * stride + x] = im.pixels.data[y * source_stride + x * 2 + 1];
         }
     } else {
-        avifRGBImage rgb;
-        avifRGBImageSetDefaults(&rgb, image.get());
-        rgb.depth = 8;
-        rgb.format = alpha ? AVIF_RGB_FORMAT_RGBA : AVIF_RGB_FORMAT_RGB;
-        rgb.pixels = const_cast<unsigned char*>(source.pixels.data);
-        rgb.rowBytes = source.width * (alpha ? 4 : 3);
-        if (avifImageRGBToYUV(image.get(), &rgb) != AVIF_RESULT_OK) return -1;
+        for (unsigned y = 0; y < im.height; ++y)
+            std::memcpy(plane + size_t(y) * stride, im.pixels.data + y * source_stride, im.width * (alpha ? 4 : 3));
     }
-    encoder->codecChoice = AVIF_CODEC_CHOICE_AOM;
-    encoder->maxThreads = 1;
-    encoder->speed = speed;
-    encoder->minQuantizer = encoder->maxQuantizer = AVIF_QUANTIZER_LOSSLESS;
-    encoder->minQuantizerAlpha = encoder->maxQuantizerAlpha = AVIF_QUANTIZER_LOSSLESS;
-    avifRWData output = AVIF_DATA_EMPTY;
-    auto result = avifEncoderWrite(encoder.get(), image.get(), &output);
+    auto profile = std::unique_ptr<heif_color_profile_nclx, decltype(&heif_nclx_color_profile_free)>(
+        heif_nclx_color_profile_alloc(), heif_nclx_color_profile_free);
+    profile->color_primaries = heif_color_primaries_unspecified;
+    profile->transfer_characteristics = heif_transfer_characteristic_unspecified;
+    profile->matrix_coefficients = gray ? heif_matrix_coefficients_ITU_R_BT_601_6 : heif_matrix_coefficients_RGB_GBR;
+    profile->full_range_flag = 1;
+    check_heif(heif_image_set_nclx_color_profile(image.get(), profile.get()));
+    auto options = std::unique_ptr<heif_encoding_options, decltype(&heif_encoding_options_free)>(
+        heif_encoding_options_alloc(), heif_encoding_options_free);
+    options->output_nclx_profile = profile.get();
+    check_heif(heif_context_encode_image(context.get(), image.get(), encoder.get(), options.get(), nullptr));
+    auto bytes = std::make_unique<Bytes>();
+    heif_writer writer{1, [](heif_context*, const void* buffer, size_t length, void* userdata) {
+        auto& result = *static_cast<Bytes*>(userdata);
+        const auto* start = static_cast<const unsigned char*>(buffer);
+        result.insert(result.end(), start, start + length);
+        return heif_error{heif_error_Ok, heif_suberror_Unspecified, "Success"};
+    }};
+    check_heif(heif_context_write(context.get(), &writer, bytes.get()));
     auto ns = elapsed(start);
-    if (result != AVIF_RESULT_OK) {
-        avifRWDataFree(&output);
-        return -1;
-    }
-    *data = output.data;
-    *size = output.size;
-    *owner = output.data;
+    *data = bytes->data();
+    *size = bytes->size();
+    *owner = bytes.release();
     return ns;
 } catch (const std::exception&) {
     return -1;
 }
 
-extern "C" long long verify_native(const ImageView* image_source, const unsigned char* data, size_t size) try {
-    const auto& source = *image_source;
-    std::unique_ptr<avifImage, decltype(&avifImageDestroy)> image(avifImageCreateEmpty(), avifImageDestroy);
-    std::unique_ptr<avifDecoder, decltype(&avifDecoderDestroy)> decoder(avifDecoderCreate(), avifDecoderDestroy);
-    if (!image || !decoder) return -1;
-    decoder->codecChoice = AVIF_CODEC_CHOICE_AOM;
-    decoder->maxThreads = 1;
-    if (avifDecoderReadMemory(decoder.get(), image.get(), data, size) != AVIF_RESULT_OK ||
-        image->width != source.width || image->height != source.height) return -1;
-    Bytes actual(source.pixels.size);
-    avifRGBImage rgb;
-    avifRGBImageSetDefaults(&rgb, image.get());
-    rgb.depth = 8;
-    rgb.pixels = actual.data();
-    rgb.rowBytes = source.width * 4;
-    if (avifImageYUVToRGB(image.get(), &rgb) != AVIF_RESULT_OK) return -1;
-    return std::memcmp(actual.data(), source.pixels.data, actual.size()) == 0 ? 0 : -1;
+extern "C" void free_native(void* owner) { delete static_cast<Bytes*>(owner); }
+
+extern "C" long long verify_native(const ImageView* source, const unsigned char* data, size_t size) try {
+    auto context = std::unique_ptr<heif_context, decltype(&heif_context_free)>(heif_context_alloc(), heif_context_free);
+    check_heif(heif_context_read_from_memory_without_copy(context.get(), data, size, nullptr));
+    heif_image_handle* raw_handle = nullptr;
+    check_heif(heif_context_get_primary_image_handle(context.get(), &raw_handle));
+    auto handle = std::unique_ptr<heif_image_handle, decltype(&heif_image_handle_release)>(raw_handle, heif_image_handle_release);
+    auto options = std::unique_ptr<heif_decoding_options, decltype(&heif_decoding_options_free)>(
+        heif_decoding_options_alloc(), heif_decoding_options_free);
+    options->strict_decoding = 1;
+    options->num_codec_threads = 1;
+    options->output_image_nclx_profile_passthrough = 1;
+    heif_image* raw_image = nullptr;
+    check_heif(heif_decode_image(handle.get(), &raw_image, heif_colorspace_RGB, heif_chroma_interleaved_RGBA, options.get()));
+    auto image = std::unique_ptr<heif_image, decltype(&heif_image_release)>(raw_image, heif_image_release);
+    if (heif_image_get_width(image.get(), heif_channel_interleaved) != source->width ||
+        heif_image_get_height(image.get(), heif_channel_interleaved) != source->height) return -1;
+    int stride;
+    const auto* actual = heif_image_get_plane_readonly(image.get(), heif_channel_interleaved, &stride);
+    for (unsigned y = 0; y < source->height; ++y)
+        if (std::memcmp(actual + size_t(y) * stride, source->pixels.data + size_t(y) * source->width * 4, source->width * 4)) return -1;
+    return 0;
 } catch (const std::exception&) {
     return -1;
-}
-
-extern "C" void free_native(void* owner) {
-    avifFree(owner);
 }

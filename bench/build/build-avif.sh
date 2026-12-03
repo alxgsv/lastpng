@@ -1,11 +1,16 @@
 #!/bin/bash
 source "$(dirname "$0")/common.sh"
+prefix="$(uv run --locked python -c 'from libheif_binary import PACKAGE_DIR; print(PACKAGE_DIR)')"
+library="$prefix/lib/libheif.so.1"
 if [ "$extension" = dylib ]; then
-    prefix="$(brew --prefix libavif)"
-else
-    archive libavif-1.4.2 https://codeload.github.com/AOMediaCodec/libavif/tar.gz/refs/tags/v1.4.2
-    build_cmake libavif-1.4.2 avif -DAVIF_CODEC_AOM=SYSTEM -DAVIF_LIBYUV=OFF -DAVIF_BUILD_APPS=OFF
-    prefix="$work/avif"
+    version="$(cat "$prefix/LIBVERSION")"
+    library="$prefix/lib/libheif.$version.dylib"
+    shared+=(-Wl,-headerpad_max_install_names)
 fi
-"$cxx" -O3 -std=c++17 -fPIC "${shared[@]}" native/avif.cpp -I"$prefix/include" -L"$prefix/lib" -lavif \
-    -Wl,-rpath,"$prefix/lib" -o "$work/bin/avif-aom.$extension"
+output="$work/bin/avif-aom.$extension"
+"$cxx" -O3 -std=c++17 -fPIC "${shared[@]}" native/avif.cpp -I"$prefix/include" "$library" \
+    -Wl,-rpath,"$prefix/lib" -o "$output"
+if [ "$extension" = dylib ]; then
+    install_name_tool -change @rpath/libheif.1.dylib "$library" "$output"
+    codesign --force --sign - "$output"
+fi

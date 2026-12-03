@@ -53,17 +53,17 @@ FROM base AS bench
 WORKDIR /opt/bench
 COPY build/common.sh build/build-webp.sh build/build-avif.sh build/build-qoi.sh build/
 COPY native/webp.cpp native/avif.cpp native/qoi.cpp native/image.hpp native/
-RUN apt-get update && apt-get install -y --no-install-recommends libwebp-dev libaom-dev liblcms2-2 && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends liblcms2-2 && rm -rf /var/lib/apt/lists/*
+RUN python3 -m pip install --no-cache-dir uv==0.13.3
+COPY pyproject.toml uv.lock ./
+ENV UV_LINK_MODE=copy
+RUN uv sync --locked --python /usr/bin/python3
 RUN --mount=type=cache,id=build-lock,target=/tmp/build-lock,sharing=locked \
     bash build/build-webp.sh "$BUILD" && \
     bash build/build-avif.sh "$BUILD" && \
     bash build/build-qoi.sh "$BUILD"
 COPY --from=jxl /opt/bench/.build/jxl/ .build/jxl/
 COPY --from=jxl /opt/bench/.build/bin/ .build/bin/
-RUN python3 -m pip install --no-cache-dir uv==0.13.3
-COPY pyproject.toml uv.lock ./
-ENV UV_LINK_MODE=copy
-RUN uv sync --locked --python /usr/bin/python3
 COPY --from=png /opt/bench/.build/bin/ .build/bin/
 COPY --from=spng /opt/bench/.build/bin/ .build/bin/
 COPY --from=zopfli /opt/bench/.build/bin/ .build/bin/

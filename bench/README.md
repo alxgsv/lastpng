@@ -9,7 +9,7 @@ Compare LastPNG and reference encoders on the PNG corpus. Each encoder is single
 ```sh
 sudo apt-get update
 sudo apt-get install -y build-essential cmake curl pkg-config python3 python3-venv \
-    libwebp-dev libaom-dev liblcms2-dev
+    liblcms2-dev
 git submodule update --init corpus
 uv sync --project bench --locked
 bash bench/build/build.sh
@@ -33,7 +33,7 @@ python benchmark.py /work/bench-linux.sqlite
 **macOS arm64:**
 
 ```sh
-brew install cmake zlib webp libavif jpeg-xl uv
+brew install cmake zlib webp jpeg-xl uv
 git submodule update --init corpus
 uv sync --project bench --locked
 bash bench/build/build.sh
@@ -65,11 +65,9 @@ python benchmark.py fnbli-amd64.sqlite --encoder fnbli
 | imagezero | default | Opaque RGB/RGBA8 only; dimensions ≤16,384 |
 | fnbli | default | Linux amd64 with AVX2; opaque RGB/Gray8; dimensions ≤32,000 |
 | webp | 0–8; explicit 9 | Lossless `cwebp -z N`; dimensions ≤16,383 |
-| avif-aom | 7–9; explicit 0–6 | Lossless AOM; 0 slowest. Reversible YCgCo-Re for RGB, monochrome for grayscale; dimensions ≤65,536 |
+| avif-aom | 7–9; explicit 0–6 | Lossless AOM; 0 slowest. RGB/GBR identity in 8-bit 4:4:4, monochrome for grayscale; dimensions ≤65,536 |
 | jxl | 1–7; explicit 8–11 | Lossless JPEG XL; higher effort is slower; supports 16-bit samples |
 | qoi | default | Fewer than 400 million pixels |
-
-`avif-aom` uses reversible YCgCo-Re (8-bit RGB → 10-bit 4:4:4) because an eight-image, single-threaded pilot at speed 6 produced 14.8% smaller output than GBR, with slower encoding. Stock `avifenc --lossless` defaults to GBR/identity and speed 6. Here, `--encoder avif-aom` selects speeds 7–9 by default. [avifenc defaults](https://github.com/AOMediaCodec/libavif/blob/main/apps/avifenc.c).
 
 Filter images with `--min-pixels` or `--raw-bytes-below`. Input conversion and eligibility follow the policy below.
 
@@ -78,7 +76,7 @@ uv run --project bench bench/benchmark.py bench/full-arm64.sqlite \
     --encoder avif-aom:9 --workers 4
 ```
 
-`make -C bench iteration` rebuilds and overwrites LastPNG in `bench/iteration-<arch>.sqlite`: L1–4 use 4 workers and default repeats; L5–6 use 8 workers and one repeat.
+`make -C bench iteration` rebuilds and overwrites LastPNG in `bench/iteration-<arch>.sqlite`: L1–4 use 4 workers; L5–6 use 8 workers.
 
 ## Input preparation
 
@@ -101,15 +99,15 @@ List saved series without loading codecs, reading the corpus or modifying the da
 uv run --project bench bench/benchmark.py bench/full-arm64.sqlite --list
 ```
 
-The listing shows completed, successful, unsupported, failed and missing measurements per series, relative to the corpus images stored in the database. It ends with resume commands for incomplete series, preserving workers and repeat settings. Run those commands on the saved platform and CPU; unavailable presets are listed without a command.
+The listing shows completed, successful, unsupported, failed and missing measurements per series, relative to the corpus images stored in the database. It ends with resume commands for incomplete series, preserving workers. Run those commands on the saved platform and CPU; unavailable presets are listed without a command.
 
 Timing includes encoder setup, internal transformations, compression and output allocation. Input reading, preparation and verification are excluded; **ZopfliPNG also times PNG decoding**. Every attempt is pixel-verified: dimensions and alpha must match; RGB must match at nonzero alpha for PNG and WebP, everywhere for other formats.
 
 The CPU warms up for one second on all workers before measurements. Warmup time is excluded from results; use `--warmup SECONDS` to change the duration or `--warmup 0` to disable it.
 
-By default, inputs ≤2 MB of packed pixels get two attempts; larger inputs get one (`--repeats`, `--repeat-max-mb`). The fastest verified attempt supplies both time and size.
+Encoding is measured twice only when the first attempt takes less than 100 ms. The fastest verified attempt supplies both time and size.
 
-Rerun to resume: completed/unsupported files are skipped, failures and interrupted measurements retried. A series is `(corpus, platform, architecture, encoder, preset)`. Pending series require matching CPU, workers, repeat policy and timing boundary; conflicts suggest flags. Version changes only warn. Omitted flags use defaults. Completed series bypass checks; the corpus is assumed immutable.
+Rerun to resume: completed/unsupported files are skipped, failures and interrupted measurements retried. A series is `(corpus, platform, architecture, encoder, preset)`. Pending series require matching CPU, workers and timing boundary; conflicts suggest flags. Version changes only warn. Omitted flags use defaults. Completed series bypass checks; the corpus is assumed immutable.
 
 **`--overwrite` deletes entire selected series, including files outside the current selection**, and replaces their settings.
 

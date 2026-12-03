@@ -34,7 +34,7 @@ class AvifTests(unittest.TestCase):
             exact16 = png('exact16.png', b''.join(bytes([x, x]) for x in pixels), depth=16)
             changed = png('changed.png', bytes([12]) + pixels[1:])
             different_shape = png('shape.png', pixels + pixels[:4], width=3)
-            for preset in range(11):
+            for preset in range(10):
                 for path in (source,):
                     with self.subTest(preset=preset, path=path):
                         ns, data = codec.encode(str(preset), path)
@@ -42,7 +42,9 @@ class AvifTests(unittest.TestCase):
                         encoded = bytes(data)
                         color_offset = encoded.index(b'colrnclx')
                         matrix = struct.unpack_from('>H', encoded, color_offset + 12)[0]
-                        self.assertEqual(matrix, 16)  # YCgCo-Re
+                        self.assertEqual(matrix, 0)  # RGB/GBR identity
+                        av1_offset = encoded.index(b'av1C')
+                        self.assertEqual(encoded[av1_offset + 6] & 0x40, 0)  # 8-bit samples
                         self.assertEqual(codec.verify(source, data), 0)
                         self.assertLess(codec.verify(changed, data), 0)
                         self.assertLess(codec.verify(different_shape, data), 0)

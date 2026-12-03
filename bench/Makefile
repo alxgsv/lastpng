@@ -4,7 +4,7 @@ DB := iteration-$(patsubst x86_64,amd64,$(patsubst aarch64,arm64,$(ARCH))).sqlit
 iteration:
 	cargo build --lib --release --locked
 	uv run benchmark.py $(DB) --encoder lastpng:1,2,3,4 --workers 4 --overwrite
-	uv run benchmark.py $(DB) --encoder lastpng:5,6 --workers 8 --repeats 1 --overwrite
+	uv run benchmark.py $(DB) --encoder lastpng:5,6 --workers 8 --overwrite
 
 .PHONY: docker_build docker_shell
 docker_build:
