@@ -86,10 +86,10 @@ class TestLastPNGImageProcessing < Minitest::Test
   end
 
   def test_destinations_with_vips_options_go_to_libvips
-    pipeline.convert("png").call(destination: File.join(@dir, "out[strip]"))
+    pipeline.convert("png").call(destination: File.join(@dir, "out.png[strip]"))
     assert_empty @calls
-    assert File.file?(File.join(@dir, "out"))
-    refute File.exist?(File.join(@dir, "out[strip]"))
+    assert File.file?(File.join(@dir, "out.png"))
+    refute File.exist?(File.join(@dir, "out.png[strip]"))
   end
 
   def test_options_for_other_savers_are_ignored_like_image_processing_does

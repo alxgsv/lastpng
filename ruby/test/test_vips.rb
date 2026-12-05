@@ -171,11 +171,15 @@ class TestLastPNGVips < Minitest::Test
   end
 
   def test_coded_images_are_not_supported
-    # Four uchar bands tagged sRGB, but LabQ-coded.
-    labq = ::Vips::Image.black(4, 4, bands: 3).copy(interpretation: :lab).Lab2LabQ.copy(interpretation: :srgb)
+    labq = ::Vips::Image.black(4, 4, bands: 3).copy(interpretation: :lab).Lab2LabQ
     assert_equal :labq, labq.coding
     refute LastPNG::Vips.supported?(labq)
     assert_nil LastPNG::Vips.encode(labq)
+    # Older libvips lets a coded image be retagged as sRGB; newer releases
+    # refuse, so check the coding guard with a stand-in.
+    header = Struct.new(:bands, :coding, :format, :interpretation)
+    assert LastPNG::Vips.supported?(header.new(4, :none, :uchar, :srgb))
+    refute LastPNG::Vips.supported?(header.new(4, :rad, :uchar, :srgb))
   end
 
   def test_exif_short_dimensions_that_do_not_fit_are_left_alone
