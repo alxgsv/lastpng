@@ -83,7 +83,6 @@ libvips' `pngsave` still handles the cases LastPNG does not cover:
 - Options LastPNG does not implement: `palette:` (lossy quantization), `bitdepth:`, `dither:`, `interlace: true`, `profile:`, and anything unrecognized.
 - Images that need conversion first: CMYK, Lab, float, signed, more than four bands, or 16-bit images not tagged `rgb16`/`grey16`.
 - Destinations with a libvips option string, such as `out.png[compression=9]`.
-- libvips builds without the `rawsave_buffer` operation (older releases).
 
 Set `LastPNG::ImageProcessing.enabled = false` to turn LastPNG off globally.
 

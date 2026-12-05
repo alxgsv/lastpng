@@ -21,16 +21,15 @@ module LastPNG
 
     class << self
       # Returns PNG bytes, or nil when the image is not 8-bit sRGB/greyscale or
-      # 16-bit RGB16/GREY16 with up to four bands (CMYK, Lab, float, coded, ...),
-      # or when libvips lacks rawsave_buffer (before 8.12). Callers should fall
-      # back to libvips' pngsave for those.
+      # 16-bit RGB16/GREY16 with up to four bands (CMYK, Lab, float, coded, ...).
+      # Callers should fall back to libvips' pngsave for those.
       #
       # metadata - true or :all keeps ICC, EXIF, XMP and PNG text; false or :none
       #            drops them. Also accepts a libvips keep flag set (Integer,
       #            Symbol, String or Array).
       def encode(image, level: LastPNG::DEFAULT_LEVEL, metadata: true)
         color, depth = pixel_format(image)
-        return unless color && rawsave_buffer?
+        return unless color
 
         keep = keep_flags(metadata)
         icc = keep.anybits?(KEEP[:icc]) && icc_for(image, color)
@@ -82,17 +81,26 @@ module LastPNG
 
       private
 
-      # Evaluate the pipeline through a libvips operation. ruby-vips releases the
-      # GVL for operations but not for write_to_memory, and a pipeline that calls
-      # back into Ruby (Vips::SourceCustom, progress signals) deadlocks without it.
+      # Evaluate the pipeline with the GVL released. ruby-vips binds
+      # vips_image_write_to_memory without `blocking: true`, so its
+      # Image#write_to_memory holds the GVL, and a pipeline that calls back into
+      # Ruby (Vips::SourceCustom, progress signals) deadlocks. This binds the
+      # same function from the library ruby-vips loaded, as a blocking call.
       def pixels(image)
-        image.rawsave_buffer
+        size = ::Vips::SizeStruct.new
+        data = write_to_memory.call(image, size)
+        raise ::Vips::Error if data.null?
+
+        FFI::AutoPointer.new(data, ::GLib::G_FREE).get_bytes(0, size[:value])
       end
 
-      def rawsave_buffer?
-        return @rawsave_buffer unless @rawsave_buffer.nil?
+      def write_to_memory
+        @write_to_memory ||= begin
+          symbol = ::Vips.ffi_libraries.lazy.filter_map { |lib| lib.find_function("vips_image_write_to_memory") }.first
+          raise LastPNG::Error, "libvips has no vips_image_write_to_memory" unless symbol
 
-        @rawsave_buffer = ::Vips.type_find("VipsOperation", "rawsave_buffer").nonzero? ? true : false
+          FFI::Function.new(:pointer, [:pointer, ::Vips::SizeStruct.ptr], symbol, blocking: true)
+        end
       end
 
       def pixel_format(image)

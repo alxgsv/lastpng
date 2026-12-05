@@ -157,17 +157,25 @@ class TestLastPNGVips < Minitest::Test
       m.set_type!(GObject::GSTR_TYPE, "png-comment-0-Comment", "made by a test")
       m.set_type!(GObject::GSTR_TYPE, "png-comment-1-Title", "日本")
     end
-    decoded = decode(LastPNG::Vips.encode(source))
-    assert_equal "made by a test", decoded.get("png-comment-0-Comment")
-    assert_equal "日本", decoded.get("png-comment-1-Title").force_encoding("UTF-8")
-    assert_includes chunk_types(source.pngsave_buffer), "tEXt"
-    refute_includes chunk_types(LastPNG::Vips.encode(source, metadata: %i[icc exif xmp])), "tEXt"
+    # pngsave writes tEXt, zTXt or iTXt depending on the libvips build, and the
+    # loader may renumber fields; compare the decoded text by keyword.
+    [LastPNG::Vips.encode(source), source.pngsave_buffer].each do |png|
+      decoded = decode(png)
+      text = decoded.get_fields.grep(/\Apng-comment-/).to_h do |name|
+        [name.sub(/\Apng-comment-\d+-/, ""), decoded.get(name).dup.force_encoding("UTF-8")]
+      end
+      assert_equal({ "Comment" => "made by a test", "Title" => "日本" }, text)
+    end
+    assert_includes chunk_types(LastPNG::Vips.encode(source)), "tEXt"
+    assert_empty chunk_types(LastPNG::Vips.encode(source, metadata: %i[icc exif xmp])) & %w[tEXt zTXt iTXt]
   end
 
   def test_coded_images_are_not_supported
-    rad = ::Vips::Image.black(4, 4, bands: 3).cast(:float).float2rad.copy(interpretation: :srgb)
-    refute LastPNG::Vips.supported?(rad)
-    assert_nil LastPNG::Vips.encode(rad)
+    # Four uchar bands tagged sRGB, but LabQ-coded.
+    labq = ::Vips::Image.black(4, 4, bands: 3).copy(interpretation: :lab).Lab2LabQ.copy(interpretation: :srgb)
+    assert_equal :labq, labq.coding
+    refute LastPNG::Vips.supported?(labq)
+    assert_nil LastPNG::Vips.encode(labq)
   end
 
   def test_exif_short_dimensions_that_do_not_fit_are_left_alone
